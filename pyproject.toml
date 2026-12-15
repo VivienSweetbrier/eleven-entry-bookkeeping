@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eleven-entry-bookkeeping"
+version = "2.1.0"
+description = "Deterministic Eleven-Entry Bookkeeping (Axis 11 = forgiveness): Zero-custody Ed25519 + SQLite WAL ledger, multi-hop capability-attenuating DelegationMandates, NIST FIPS 205 SLH-DSA post-quantum agility, and Cathedral v0.2 / CGA-001 Governance Debt adapter."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "AGPL-3.0-or-later"}
+authors = [
+  {name = "Christopher Vivian Duguay", email = "hello@sweetbrier.si"}
+]
+dependencies = [
+  "cryptography>=42.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[tool.setuptools]
+py-modules = [
+  "ledger",
+  "ledger_v2",
+  "nf11_francotrope",
+  "pq_slh_dsa_fips205",
+  "pq_ledger_v2",
+  "cathedral_11e_adapter",
+  "demo",
+  "demo_cathedral_11e",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
