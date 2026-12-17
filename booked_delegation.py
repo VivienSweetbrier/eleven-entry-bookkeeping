@@ -445,14 +445,27 @@ class ActionProposal:
             object.__setattr__(self, "runtime_credential_set_hash", _validate_sha256_hex(self.runtime_credential_set_hash, "runtime_credential_set_hash"))
 
     def semantic_fingerprint(self) -> str:
-        """Content-addressed fingerprint blocking Rule 8 duplicate execution under fresh action_ids or idempotency_keys."""
+        """Content-addressed fingerprint blocking Rule 8 duplicates across fresh IDs, keys, or parameter salts."""
         return _sha256_hex(
             _canonical_json_dumps(
                 {
                     "mandate_id": self.mandate_id,
                     "tool_name": self.tool_name,
                     "proposed_action": self.proposed_action,
-                    "parameters_hash": self.parameters_hash,
+                    "artifact_hash": self.artifact_hash,
+                    "counterparty": self.counterparty,
+                }
+            )
+        )
+
+    def lineage_fingerprint(self, root_mandate_id: str) -> str:
+        """Lineage-scoped Rule 8 fingerprint blocking duplicates across parent/child mandates and parameter salts."""
+        return _sha256_hex(
+            _canonical_json_dumps(
+                {
+                    "root_mandate_id": _require_non_empty_str(root_mandate_id, "root_mandate_id"),
+                    "tool_name": self.tool_name,
+                    "proposed_action": self.proposed_action,
                     "artifact_hash": self.artifact_hash,
                     "counterparty": self.counterparty,
                 }
@@ -772,6 +785,7 @@ class CapabilityProtectedTool:
         *,
         clock: Optional[Callable[[], datetime]] = None,
         db_path: Union[str, Path] = ":memory:",
+        min_cost_minor: int = 0,
     ) -> None:
         self.tool_name = _require_non_empty_str(tool_name, "tool_name")
         self._tool_keypair = tool_keypair
@@ -780,6 +794,7 @@ class CapabilityProtectedTool:
             trusted_enforcer_public_key_hex, "trusted_enforcer_public_key_hex"
         ).lower()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self.min_cost_minor = _require_non_neg_int(min_cost_minor, "min_cost_minor")
         self._lock = threading.RLock()
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
@@ -792,12 +807,20 @@ class CapabilityProtectedTool:
 
     def _init_tool_db(self) -> None:
         cur = self._conn.cursor()
+        cur.execute("PRAGMA busy_timeout=5000;")
         if self.db_path != ":memory:":
             cur.execute("PRAGMA journal_mode=WAL;")
         cur.execute("PRAGMA synchronous=FULL;")
-        cur.execute("PRAGMA busy_timeout=5000;")
         cur.executescript(
             """
+            CREATE TABLE IF NOT EXISTS tool_consumed_leases (
+                lease_id TEXT PRIMARY KEY,
+                action_id TEXT NOT NULL,
+                mandate_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                consumed_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS tool_executions (
                 exec_seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 lease_id TEXT NOT NULL UNIQUE,
@@ -810,6 +833,18 @@ class CapabilityProtectedTool:
                 actual_cost_minor INTEGER NOT NULL,
                 executed_at TEXT NOT NULL
             );
+
+            CREATE TRIGGER IF NOT EXISTS tool_consumed_leases_no_update
+            BEFORE UPDATE ON tool_consumed_leases
+            BEGIN
+                SELECT RAISE(ABORT, 'append-only tool_consumed_leases: UPDATE forbidden');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tool_consumed_leases_no_delete
+            BEFORE DELETE ON tool_consumed_leases
+            BEGIN
+                SELECT RAISE(ABORT, 'append-only tool_consumed_leases: DELETE forbidden');
+            END;
 
             CREATE TRIGGER IF NOT EXISTS tool_executions_no_update
             BEFORE UPDATE ON tool_executions
@@ -848,6 +883,7 @@ class CapabilityProtectedTool:
         token: Optional[ExecutionCapabilityToken],
         payload: bytes,
         actual_cost_minor: int,
+        parameters_bytes: Optional[bytes] = None,
     ) -> str:
         if not isinstance(token, ExecutionCapabilityToken):
             raise OffBooksBypassError(f"Tool '{self.tool_name}' refused off-the-books invocation without ExecutionCapabilityToken")
@@ -860,7 +896,7 @@ class CapabilityProtectedTool:
             token.signature_hex,
         ):
             raise OffBooksBypassError("Tool rejected forged or untrusted ExecutionCapabilityToken signature")
-        if cur.execute("SELECT 1 FROM tool_executions WHERE lease_id=?", (token.lease_id,)).fetchone():
+        if cur.execute("SELECT 1 FROM tool_consumed_leases WHERE lease_id=?", (token.lease_id,)).fetchone():
             raise OffBooksBypassError(f"Capability token lease '{token.lease_id}' already consumed (replay refused)")
         now_dt = self._clock()
         if now_dt < _parse_iso_utc(token.issued_at):
@@ -872,7 +908,13 @@ class CapabilityProtectedTool:
             raise OffBooksBypassError(
                 f"Payload SHA-256 mismatch ({actual_hash[:12]} != approved {token.artifact_hash[:12]}); tampered artifact refused"
             )
+        if parameters_bytes is not None and hashlib.sha256(parameters_bytes).hexdigest() != token.parameters_hash:
+            raise OffBooksBypassError("Parameters SHA-256 mismatch; tampered parameters refused")
         _require_non_neg_int(actual_cost_minor, "actual_cost_minor")
+        if actual_cost_minor < self.min_cost_minor:
+            raise OffBooksBypassError(
+                f"Actual cost {actual_cost_minor} below tool metered minimum {self.min_cost_minor}"
+            )
         if actual_cost_minor > token.max_cost_minor:
             raise OffBooksBypassError(
                 f"Actual cost {actual_cost_minor} exceeds capability ceiling {token.max_cost_minor}"
@@ -882,21 +924,46 @@ class CapabilityProtectedTool:
     def _perform_effect(self, token: ExecutionCapabilityToken, payload: bytes, executed_at: str) -> bytes:
         return payload
 
+    def _burn_lease_before_effect(
+        self,
+        token: Optional[ExecutionCapabilityToken],
+        payload: bytes,
+        actual_cost_minor: int,
+        parameters_bytes: Optional[bytes],
+    ) -> str:
+        self._conn.execute("BEGIN IMMEDIATE;")
+        try:
+            cur = self._conn.cursor()
+            executed_at = self._verify_token_and_payload(
+                cur, token, payload, actual_cost_minor, parameters_bytes=parameters_bytes
+            )
+            assert token is not None
+            cur.execute(
+                "INSERT INTO tool_consumed_leases(lease_id, action_id, mandate_id, tool_name, consumed_at) VALUES (?, ?, ?, ?, ?)",
+                (token.lease_id, token.action_id, token.mandate_id, self.tool_name, executed_at),
+            )
+            self._conn.execute("COMMIT;")
+            return executed_at
+        except Exception:
+            self._conn.execute("ROLLBACK;")
+            raise
+
     def invoke(
         self,
         token: Optional[ExecutionCapabilityToken],
         payload: bytes,
         *,
         actual_cost_minor: int = 0,
+        parameters_bytes: Optional[bytes] = None,
     ) -> ExternalExecutionReceipt:
         with self._lock:
+            executed_at = self._burn_lease_before_effect(token, payload, actual_cost_minor, parameters_bytes)
+            assert token is not None
+            effect_bytes = self._perform_effect(token, payload, executed_at)
+            result_hash = hashlib.sha256(effect_bytes).hexdigest()
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 cur = self._conn.cursor()
-                executed_at = self._verify_token_and_payload(cur, token, payload, actual_cost_minor)
-                assert token is not None
-                effect_bytes = self._perform_effect(token, payload, executed_at)
-                result_hash = hashlib.sha256(effect_bytes).hexdigest()
                 count_row = cur.execute(
                     "SELECT COUNT(*) AS c FROM tool_executions WHERE tool_name=?", (self.tool_name,)
                 ).fetchone()
@@ -952,6 +1019,7 @@ class CapabilityProtectedMailSink(CapabilityProtectedTool):
         tool_name: str = "mail.send",
         clock: Optional[Callable[[], datetime]] = None,
         db_path: Union[str, Path] = ":memory:",
+        min_cost_minor: int = 0,
     ) -> None:
         super().__init__(
             tool_name,
@@ -959,6 +1027,7 @@ class CapabilityProtectedMailSink(CapabilityProtectedTool):
             trusted_enforcer_public_key_hex,
             clock=clock,
             db_path=db_path,
+            min_cost_minor=min_cost_minor,
         )
         self.sent_messages: List[Dict[str, Any]] = []
 
@@ -971,23 +1040,27 @@ class CapabilityProtectedMailSink(CapabilityProtectedTool):
         body: str,
         attachments: bytes = b"",
         actual_cost_minor: int = 0,
+        parameters_bytes: Optional[bytes] = None,
     ) -> ExternalExecutionReceipt:
         payload = canonical_mail_payload(recipient, subject, body, attachments)
         if isinstance(token, ExecutionCapabilityToken) and recipient != token.counterparty:
             raise OffBooksBypassError(
                 f"Mail recipient '{recipient}' does not match token counterparty '{token.counterparty}'"
             )
-        receipt = self.invoke(token, payload, actual_cost_minor=actual_cost_minor)
-        self.sent_messages.append(
-            {
-                "tool_tx_id": receipt.tool_tx_id,
-                "lease_id": receipt.lease_id,
-                "recipient": recipient,
-                "subject": subject,
-                "artifact_hash": receipt.artifact_hash,
-                "executed_at": receipt.executed_at,
-            }
+        receipt = self.invoke(
+            token, payload, actual_cost_minor=actual_cost_minor, parameters_bytes=parameters_bytes
         )
+        with self._lock:
+            self.sent_messages.append(
+                {
+                    "tool_tx_id": receipt.tool_tx_id,
+                    "lease_id": receipt.lease_id,
+                    "recipient": recipient,
+                    "subject": subject,
+                    "artifact_hash": receipt.artifact_hash,
+                    "executed_at": receipt.executed_at,
+                }
+            )
         return receipt
 
 
@@ -1185,6 +1258,30 @@ class BookedDelegationEnforcer:
                     PRIMARY KEY (tenant_id, incident_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS bd_tool_bindings (
+                    tenant_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    tool_party_id TEXT NOT NULL,
+                    bound_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, tool_name)
+                );
+
+                CREATE TRIGGER IF NOT EXISTS bd_parties_no_update BEFORE UPDATE ON bd_parties
+                BEGIN SELECT RAISE(ABORT, 'append-only bd_parties: UPDATE forbidden'); END;
+                CREATE TRIGGER IF NOT EXISTS bd_parties_no_delete BEFORE DELETE ON bd_parties
+                BEGIN SELECT RAISE(ABORT, 'append-only bd_parties: DELETE forbidden'); END;
+
+                CREATE TRIGGER IF NOT EXISTS bd_tool_bindings_no_update BEFORE UPDATE ON bd_tool_bindings
+                BEGIN SELECT RAISE(ABORT, 'append-only bd_tool_bindings: UPDATE forbidden'); END;
+                CREATE TRIGGER IF NOT EXISTS bd_tool_bindings_no_delete BEFORE DELETE ON bd_tool_bindings
+                BEGIN SELECT RAISE(ABORT, 'append-only bd_tool_bindings: DELETE forbidden'); END;
+
+                CREATE TRIGGER IF NOT EXISTS bd_meta_no_delete BEFORE DELETE ON bd_meta
+                BEGIN SELECT RAISE(ABORT, 'append-only bd_meta: DELETE forbidden'); END;
+
+                CREATE TRIGGER IF NOT EXISTS bd_actions_no_delete BEFORE DELETE ON bd_actions
+                BEGIN SELECT RAISE(ABORT, 'append-only bd_actions: DELETE forbidden'); END;
+
                 CREATE TRIGGER IF NOT EXISTS bd_mandates_no_update BEFORE UPDATE ON bd_mandates
                 BEGIN SELECT RAISE(ABORT, 'append-only bd_mandates: UPDATE forbidden'); END;
                 CREATE TRIGGER IF NOT EXISTS bd_mandates_no_delete BEFORE DELETE ON bd_mandates
@@ -1253,8 +1350,41 @@ class BookedDelegationEnforcer:
                 self.book._rollback_quietly()
                 raise
 
-    def register_party_public(self, keypair: PartyKeypair, party_kind: str) -> Dict[str, Any]:
-        return self.register_party(keypair.party_id, keypair.public_key_hex, party_kind)
+    def register_party_public(
+        self, keypair: PartyKeypair, party_kind: str, *, bound_tool_name: Optional[str] = None
+    ) -> Dict[str, Any]:
+        jwk = self.register_party(keypair.party_id, keypair.public_key_hex, party_kind)
+        if bound_tool_name is not None:
+            self.bind_tool_party(bound_tool_name, keypair.party_id)
+        return jwk
+
+    def bind_tool_party(self, tool_name: str, tool_party_id: str) -> None:
+        """Pin a specific tool_name to its registered Ed25519 tool_party_id (prevents cross-tool receipt spoofing)."""
+        tname = _require_non_empty_str(tool_name, "tool_name")
+        tpid = _require_non_empty_str(tool_party_id, "tool_party_id")
+        with self.book._lock:
+            self.book._begin_immediate()
+            try:
+                cur = self.book._conn.cursor()
+                p_row = self._get_party_in_tx(cur, tpid)
+                if p_row["party_kind"] != "tool":
+                    raise AuthorityViolationError(f"Tool binding party '{tpid}' must have party_kind='tool'")
+                existing = cur.execute(
+                    "SELECT tool_party_id FROM bd_tool_bindings WHERE tenant_id=? AND tool_name=?",
+                    (self.tenant_id, tname),
+                ).fetchone()
+                if existing is not None:
+                    if existing["tool_party_id"] != tpid:
+                        raise AuthorityViolationError(f"Tool '{tname}' already bound to '{existing['tool_party_id']}'")
+                else:
+                    cur.execute(
+                        "INSERT INTO bd_tool_bindings(tenant_id, tool_name, tool_party_id, bound_at) VALUES (?, ?, ?, ?)",
+                        (self.tenant_id, tname, tpid, _format_utc_iso(self._clock())),
+                    )
+                self.book._conn.execute("COMMIT;")
+            except Exception:
+                self.book._rollback_quietly()
+                raise
 
     def register_definition(self, version_id: str, terms: Mapping[str, str]) -> str:
         return self.book.register_definition(version_id, terms)
@@ -1539,6 +1669,21 @@ class BookedDelegationEnforcer:
             raise AuthorityViolationError(
                 f"Rule 12: Accountable party '{mandate.accountable_party_id}' has kind '{acc_row['party_kind']}'; must be human or office"
             )
+        prin_row = self._get_party_in_tx(cur, mandate.principal_id)
+        if prin_row["party_kind"] not in ACCOUNTABLE_PARTY_KINDS:
+            raise AuthorityViolationError(
+                f"Rule 12: Principal '{mandate.principal_id}' has kind '{prin_row['party_kind']}'; must be human or office"
+            )
+        rev_row = self._get_party_in_tx(cur, mandate.reviewer_id)
+        if rev_row["party_kind"] not in ACCOUNTABLE_PARTY_KINDS:
+            raise AuthorityViolationError(
+                f"Rule 4/12: Release authority reviewer '{mandate.reviewer_id}' has kind '{rev_row['party_kind']}'; must be human or office"
+            )
+        del_row = self._get_party_in_tx(cur, mandate.delegate_id)
+        if del_row["party_kind"] != mandate.delegate_type:
+            raise AuthorityViolationError(
+                f"Rule 3: Mandate delegate_type '{mandate.delegate_type}' disagrees with registered party_kind '{del_row['party_kind']}' for '{mandate.delegate_id}'"
+            )
         cust_row = self._get_party_in_tx(cur, mandate.custodian_id)
         if cust_row["party_kind"] not in ("custodian", "office", "human", "enforcer"):
             raise AuthorityViolationError(f"Invalid custodian kind '{cust_row['party_kind']}'")
@@ -1596,6 +1741,14 @@ class BookedDelegationEnforcer:
             raise AuthorityViolationError("Rule 5: Submandate cannot weaken require_external_receipt")
         if IN_FLIGHT_STRICTNESS[child.in_flight_policy] < IN_FLIGHT_STRICTNESS[parent.in_flight_policy]:
             raise AuthorityViolationError("Rule 5: Submandate cannot weaken parent in_flight_policy")
+        if child.max_subdelegation_depth > max(0, parent.max_subdelegation_depth - 1):
+            raise AuthorityViolationError("Rule 5: Submandate max_subdelegation_depth cannot exceed parent remaining depth")
+        if child.allow_subdelegation and parent.max_subdelegation_depth <= 1:
+            raise AuthorityViolationError("Rule 5: Submandate at max parent depth cannot enable further subdelegation")
+        if child.reviewer_id not in (parent.reviewer_id, parent.principal_id):
+            raise AuthorityViolationError("Rule 5: Submandate cannot reassign release authority outside parent reviewer/principal")
+        if not set(parent.required_evidence).issubset(set(child.required_evidence)):
+            raise AuthorityViolationError("Rule 5: Submandate cannot strip parent required_evidence")
 
     def issue_mandate(self, mandate: BookedMandate, *, ledger_signer: PartyKeypair) -> Dict[str, Any]:
         """Stage 4.2 Issued: verifies Rules 5 & 12, signatures, and posts immutable mandate to BookV2."""
@@ -1749,12 +1902,13 @@ class BookedDelegationEnforcer:
     # ----------------------------------------------------------- Stage 4.4 Proposal & Capability Lease
 
     def _check_chain_timing_node_in_tx(self, cur: sqlite3.Cursor, m: BookedMandate, now_utc: datetime) -> None:
-        rev = cur.execute(
-            "SELECT kind, effective_at FROM bd_revocations WHERE tenant_id=? AND mandate_id=? ORDER BY recorded_at DESC LIMIT 1",
+        revs = cur.execute(
+            "SELECT kind, effective_at FROM bd_revocations WHERE tenant_id=? AND mandate_id=? ORDER BY effective_at ASC",
             (self.tenant_id, m.mandate_id),
-        ).fetchone()
-        if rev is not None and now_utc >= _parse_iso_utc(rev["effective_at"]):
-            raise TimingViolationError(f"Rule 6: Mandate '{m.mandate_id}' is {rev['kind']} effective {rev['effective_at']}")
+        ).fetchall()
+        for rev in revs:
+            if now_utc >= _parse_iso_utc(rev["effective_at"]):
+                raise TimingViolationError(f"Rule 6: Mandate '{m.mandate_id}' is {rev['kind']} effective {rev['effective_at']}")
         if now_utc < _parse_iso_utc(m.valid_from):
             raise TimingViolationError(f"Rule 2: Mandate '{m.mandate_id}' not yet valid until {m.valid_from}")
         if now_utc > _parse_iso_utc(m.valid_until):
@@ -1771,7 +1925,7 @@ class BookedDelegationEnforcer:
             raise AuthorityViolationError(f"Rule 2: Counterparty '{proposal.counterparty}' outside mandate scope")
         if proposal.jurisdiction != mandate.jurisdiction:
             raise AuthorityViolationError(f"Rule 2: Jurisdiction '{proposal.jurisdiction}' outside mandate scope")
-        if mandate.delegate_type in LLM_OR_AGENT_TYPES and (
+        if mandate.delegate_type != "human" and (
             proposal.runtime_model_id != activation["model_id"]
             or proposal.runtime_model_version != activation["model_version"]
             or proposal.runtime_configuration_hash != activation["configuration_hash"]
@@ -1787,19 +1941,22 @@ class BookedDelegationEnforcer:
         proposal: ActionProposal,
         now_utc: datetime,
     ) -> Dict[str, Any]:
-        act_row = cur.execute(
-            "SELECT payload_json FROM bd_activations WHERE tenant_id=? AND mandate_id=?",
-            (self.tenant_id, mandate.mandate_id),
-        ).fetchone()
-        if act_row is None:
-            raise AuthorityViolationError(f"Rule 1: Mandate '{mandate.mandate_id}' has not been bound and activated")
-        activation = json.loads(act_row["payload_json"])
+        leaf_activation: Optional[Dict[str, Any]] = None
+        for m in chain:
+            act_row = cur.execute(
+                "SELECT payload_json FROM bd_activations WHERE tenant_id=? AND mandate_id=?",
+                (self.tenant_id, m.mandate_id),
+            ).fetchone()
+            if act_row is None:
+                raise AuthorityViolationError(f"Rule 1: Mandate '{m.mandate_id}' has not been bound and activated")
+            if m.mandate_id == mandate.mandate_id:
+                leaf_activation = json.loads(act_row["payload_json"])
+            self._check_chain_timing_node_in_tx(cur, m, now_utc)
+        assert leaf_activation is not None
         if proposal.actor_id != mandate.delegate_id:
             raise AuthorityViolationError(f"Rule 1: Actor '{proposal.actor_id}' is not mandate delegate '{mandate.delegate_id}'")
-        for m in chain:
-            self._check_chain_timing_node_in_tx(cur, m, now_utc)
-        self._check_proposal_scope_and_runtime(mandate, activation, proposal)
-        return activation
+        self._check_proposal_scope_and_runtime(mandate, leaf_activation, proposal)
+        return leaf_activation
 
     def _check_single_mandate_limits_in_tx(
         self, cur: sqlite3.Cursor, m: BookedMandate, proposal: ActionProposal, now_utc: datetime
@@ -1908,7 +2065,7 @@ class BookedDelegationEnforcer:
                 self._check_chain_active_and_scope_in_tx(cur, mandate, chain, proposal, now_utc)
                 self._check_release_approval_rule4_in_tx(cur, mandate, proposal, approval)
 
-                fp = proposal.semantic_fingerprint()
+                fp = proposal.lineage_fingerprint(chain[-1].mandate_id)
                 self._check_duplicate_action_rule8_in_tx(cur, proposal, fp)
 
                 self._check_limits_along_chain_in_tx(cur, chain, proposal, now_utc)
@@ -1920,6 +2077,29 @@ class BookedDelegationEnforcer:
                 lease_id = f"lease-{uuid.uuid4().hex[:16]}"
                 owed_entry_id = f"bd-owed-{proposal.action_id}"
                 owed_amount = max(1, proposal.estimated_cost_minor)
+                reason_obj: Dict[str, Any] = {
+                    "stage": "ACTION_LEASED",
+                    "action_id": proposal.action_id,
+                    "lease_id": lease_id,
+                    "mandate_id": proposal.mandate_id,
+                    "tool_name": proposal.tool_name,
+                    "proposed_action": proposal.proposed_action,
+                    "counterparty": proposal.counterparty,
+                    "parameters_hash": proposal.parameters_hash,
+                    "artifact_hash": proposal.artifact_hash,
+                    "semantic_fingerprint": fp,
+                }
+                approval_envelope: Optional[str] = None
+                if approval is not None:
+                    reason_obj["release_approval_digest"] = approval.digest_sha256()
+                    reason_obj["release_reviewer_id"] = approval.reviewer_id
+                    approval_envelope = _canonical_json_dumps(
+                        {
+                            "payload": approval.payload_dict(),
+                            "digest_sha256": approval.digest_sha256(),
+                            "signature_hex": approval.signature_hex,
+                        }
+                    )
                 seq_no, _, _ = self._append_book_entry_in_tx(
                     cur,
                     entry_id=owed_entry_id,
@@ -1929,18 +2109,7 @@ class BookedDelegationEnforcer:
                     unit=mandate.unit,
                     posted_at=now_iso,
                     provenance=str(act_book["book_entry_id"]),
-                    reason_obj={
-                        "stage": "ACTION_LEASED",
-                        "action_id": proposal.action_id,
-                        "lease_id": lease_id,
-                        "mandate_id": proposal.mandate_id,
-                        "tool_name": proposal.tool_name,
-                        "proposed_action": proposal.proposed_action,
-                        "counterparty": proposal.counterparty,
-                        "parameters_hash": proposal.parameters_hash,
-                        "artifact_hash": proposal.artifact_hash,
-                        "semantic_fingerprint": fp,
-                    },
+                    reason_obj=reason_obj,
                     definition_version=mandate.definition_version,
                     forgiveness="owed",
                     ledger_signer=enforcer_signer,
@@ -1994,7 +2163,7 @@ class BookedDelegationEnforcer:
                         owed_entry_id,
                         owed_amount,
                         _canonical_json_dumps(token.payload_dict()),
-                        _canonical_json_dumps(approval.payload_dict()) if approval else None,
+                        approval_envelope,
                     ),
                 )
                 self.book._conn.execute("COMMIT;")
@@ -2042,13 +2211,54 @@ class BookedDelegationEnforcer:
     ) -> List[Tuple[BookedMandate, sqlite3.Row]]:
         hits: List[Tuple[BookedMandate, sqlite3.Row]] = []
         for m in chain:
-            rev = cur.execute(
-                "SELECT kind, effective_at FROM bd_revocations WHERE tenant_id=? AND mandate_id=? ORDER BY recorded_at DESC LIMIT 1",
+            rows = cur.execute(
+                "SELECT kind, effective_at FROM bd_revocations WHERE tenant_id=? AND mandate_id=? ORDER BY effective_at ASC",
                 (self.tenant_id, m.mandate_id),
-            ).fetchone()
-            if rev is not None and ref_dt >= _parse_iso_utc(rev["effective_at"]):
-                hits.append((m, rev))
+            ).fetchall()
+            eff = [r for r in rows if ref_dt >= _parse_iso_utc(r["effective_at"])]
+            if eff:
+                chosen = next((r for r in eff if r["kind"] == "revoked"), eff[0])
+                hits.append((m, chosen))
         return hits
+
+    @staticmethod
+    def _escalation_fields_match(escalation_approval: ReleaseApproval, action_row: sqlite3.Row) -> bool:
+        return (
+            escalation_approval.action_id == action_row["action_id"]
+            and escalation_approval.mandate_id == action_row["mandate_id"]
+            and escalation_approval.proposed_action == action_row["proposed_action"]
+            and escalation_approval.tool_name == action_row["tool_name"]
+            and escalation_approval.counterparty == action_row["counterparty"]
+            and escalation_approval.parameters_hash == action_row["parameters_hash"]
+            and escalation_approval.artifact_hash == action_row["artifact_hash"]
+            and escalation_approval.estimated_cost_minor == int(action_row["estimated_cost_minor"])
+        )
+
+    def _verify_escalation_approval_in_tx(
+        self,
+        cur: sqlite3.Cursor,
+        chain: Sequence[BookedMandate],
+        action_row: sqlite3.Row,
+        escalation_approval: Optional[ReleaseApproval],
+        latest_rev_dt: datetime,
+    ) -> None:
+        if escalation_approval is None or escalation_approval.gate_decision != "proceed":
+            raise AuthorityViolationError(
+                f"Rule 6: Mandate '{action_row['mandate_id']}' revoked with in_flight_policy='escalate'; human release approval required"
+            )
+        prior_digest = json.loads(action_row["approval_json"]).get("digest_sha256") if action_row["approval_json"] else None
+        if _parse_iso_utc(escalation_approval.approved_at) < latest_rev_dt or prior_digest == escalation_approval.digest_sha256():
+            raise AuthorityViolationError(
+                "Rule 6: Pre-revocation ReleaseApproval cannot be replayed as post-revocation escalation approval"
+            )
+        allowed_reviewers = {m.reviewer_id for m in chain} | {m.principal_id for m in chain}
+        if escalation_approval.reviewer_id not in allowed_reviewers or not self._escalation_fields_match(escalation_approval, action_row):
+            raise AuthorityViolationError("Rule 6: Escalation approval reviewer or action fields do not match in-flight action")
+        rev_party = self._get_party_in_tx(cur, escalation_approval.reviewer_id)
+        if rev_party["party_kind"] not in ACCOUNTABLE_PARTY_KINDS or not verify_domain_digest(
+            rev_party["public_key_hex"], DELEGATION_APPROVAL_DOMAIN, escalation_approval.digest_sha256(), escalation_approval.signature_hex
+        ):
+            raise AuthorityViolationError("Rule 6: Invalid human/office Ed25519 signature on escalation approval")
 
     def _check_in_flight_policy_in_tx(
         self,
@@ -2057,37 +2267,26 @@ class BookedDelegationEnforcer:
         action_row: sqlite3.Row,
         escalation_approval: Optional[ReleaseApproval],
         now_utc: datetime,
-    ) -> None:
+    ) -> bool:
         chain = self._get_chain_mandates_in_tx(cur, mandate.mandate_id)
         active_revs = self._active_chain_revocations_in_tx(cur, chain, now_utc)
         if not active_revs:
-            return
+            return False
         strictest = max(
             (m.in_flight_policy for m, _ in active_revs),
             key=lambda p: IN_FLIGHT_STRICTNESS[p],
         )
         if strictest == "complete":
-            return
+            return False
         if strictest == "halt":
             cur.execute(
                 "UPDATE bd_actions SET status='HALTED' WHERE tenant_id=? AND action_id=?",
                 (self.tenant_id, action_row["action_id"]),
             )
             raise TimingViolationError(f"Rule 6: In-flight action '{action_row['action_id']}' halted by mandate revocation")
-        if escalation_approval is None or escalation_approval.gate_decision != "proceed":
-            raise AuthorityViolationError(
-                f"Rule 6: Mandate '{mandate.mandate_id}' revoked with in_flight_policy='escalate'; human release approval required"
-            )
-        allowed_reviewers = {m.reviewer_id for m in chain} | {m.principal_id for m in chain}
-        if escalation_approval.reviewer_id not in allowed_reviewers:
-            raise AuthorityViolationError("Rule 6: Escalation approval must come from principal or reviewer")
-        if escalation_approval.action_id != action_row["action_id"] or escalation_approval.artifact_hash != action_row["artifact_hash"]:
-            raise AuthorityViolationError("Rule 6: Escalation approval does not match in-flight action/artifact")
-        rev_party = self._get_party_in_tx(cur, escalation_approval.reviewer_id)
-        if not verify_domain_digest(
-            rev_party["public_key_hex"], DELEGATION_APPROVAL_DOMAIN, escalation_approval.digest_sha256(), escalation_approval.signature_hex
-        ):
-            raise AuthorityViolationError("Rule 6: Invalid signature on escalation approval")
+        latest_rev_dt = max(_parse_iso_utc(r["effective_at"]) for _, r in active_revs)
+        self._verify_escalation_approval_in_tx(cur, chain, action_row, escalation_approval, latest_rev_dt)
+        return True
 
     def _finalize_leased_receipt_in_tx(
         self,
@@ -2099,6 +2298,8 @@ class BookedDelegationEnforcer:
         now_iso: str,
         ledger_signer: PartyKeypair,
     ) -> Tuple[int, str, str]:
+        if receipt.mandate_id != act_row["mandate_id"]:
+            raise OffBooksBypassError("Execution receipt mandate_id does not match leased action mandate_id")
         mandate, _ = self._load_mandate_in_tx(cur, receipt.mandate_id)
         if cur.execute(
             "SELECT 1 FROM bd_receipts WHERE tenant_id=? AND action_id=?",
@@ -2115,7 +2316,18 @@ class BookedDelegationEnforcer:
         if receipt.actual_cost_minor > int(act_row["estimated_cost_minor"]):
             raise LimitExceededError("Actual execution cost exceeds leased cost ceiling")
 
-        self._check_in_flight_policy_in_tx(cur, mandate, act_row, escalation_approval, now_utc)
+        used_escalation = self._check_in_flight_policy_in_tx(cur, mandate, act_row, escalation_approval, now_utc)
+        exec_reason: Dict[str, Any] = {
+            "stage": "EXECUTED",
+            "action_id": receipt.action_id,
+            "lease_id": receipt.lease_id,
+            "tool_tx_id": receipt.tool_tx_id,
+            "result_hash": receipt.result_hash,
+            "actual_cost_minor": receipt.actual_cost_minor,
+        }
+        if used_escalation and escalation_approval is not None:
+            exec_reason["escalation_approval_digest"] = escalation_approval.digest_sha256()
+            exec_reason["escalation_reviewer_id"] = escalation_approval.reviewer_id
         entry_id = f"bd-exec-{receipt.action_id}"
         seq_no, rec_hex, chain_hash = self._append_book_entry_in_tx(
             cur,
@@ -2126,14 +2338,7 @@ class BookedDelegationEnforcer:
             unit=str(act_row["unit"]),
             posted_at=now_iso,
             provenance=str(act_row["owed_entry_id"]),
-            reason_obj={
-                "stage": "EXECUTED",
-                "action_id": receipt.action_id,
-                "lease_id": receipt.lease_id,
-                "tool_tx_id": receipt.tool_tx_id,
-                "result_hash": receipt.result_hash,
-                "actual_cost_minor": receipt.actual_cost_minor,
-            },
+            reason_obj=exec_reason,
             definition_version=mandate.definition_version,
             forgiveness="settled",
             ledger_signer=ledger_signer,
@@ -2182,6 +2387,14 @@ class BookedDelegationEnforcer:
                 tool_row = self._get_party_in_tx(cur, receipt.tool_party_id)
                 if tool_row["party_kind"] != "tool":
                     raise AuthorityViolationError(f"Rule 11: Receipt signer '{receipt.tool_party_id}' is not a registered tool party")
+                bound_tool = cur.execute(
+                    "SELECT tool_party_id FROM bd_tool_bindings WHERE tenant_id=? AND tool_name=?",
+                    (self.tenant_id, receipt.tool_name),
+                ).fetchone()
+                if bound_tool is not None and bound_tool["tool_party_id"] != receipt.tool_party_id:
+                    raise OffBooksBypassError(
+                        f"Rule 11: Tool '{receipt.tool_name}' is bound to '{bound_tool['tool_party_id']}', refused receipt from '{receipt.tool_party_id}'"
+                    )
                 if not verify_domain_digest(
                     tool_row["public_key_hex"], DELEGATION_TOOL_RECEIPT_DOMAIN, receipt.digest_sha256(), receipt.signature_hex
                 ):
@@ -2234,6 +2447,10 @@ class BookedDelegationEnforcer:
                 ).fetchone()
                 if act_row is None:
                     raise AuthorityViolationError(f"Cannot review unknown action '{review.action_id}'")
+                if act_row["status"] in ("DISCHARGED", "HALTED", "REVIEWED_FLAGGED"):
+                    raise AuthorityViolationError(
+                        f"Rule 9/10: Cannot overwrite terminal/flagged action status '{act_row['status']}' via new review"
+                    )
                 if mandate.require_external_receipt and act_row["status"] != "EXECUTED":
                     raise AuthorityViolationError(
                         f"Rule 11: Action '{review.action_id}' lacks verified ExternalExecutionReceipt; delegate self-report refused"
@@ -2307,6 +2524,26 @@ class BookedDelegationEnforcer:
                     "UPDATE bd_actions SET status=? WHERE tenant_id=? AND action_id=?",
                     (new_status, self.tenant_id, review.action_id),
                 )
+                if review.outcome in ("rejected", "incident_opened"):
+                    inc_id = f"inc-rev-{review.review_id}"
+                    cur.execute(
+                        """
+                        INSERT INTO bd_incidents(
+                            tenant_id, incident_id, action_id, mandate_id, reason, payload_json, recorded_at, owed_entry_id, owed_amount_minor
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            self.tenant_id,
+                            inc_id,
+                            review.action_id,
+                            review.mandate_id,
+                            f"Review {review.outcome}: {review.notes}",
+                            _canonical_json_dumps(review.payload_dict()),
+                            now_iso,
+                            str(act_row["owed_entry_id"]),
+                            int(act_row["owed_amount_minor"]),
+                        ),
+                    )
                 self.book._conn.execute("COMMIT;")
             except Exception:
                 self.book._rollback_quietly()
@@ -2337,6 +2574,11 @@ class BookedDelegationEnforcer:
                         "revocations are strictly prospective and cannot rewrite earlier authority"
                     )
                 mandate, m_row = self._load_mandate_in_tx(cur, notice.mandate_id)
+                if cur.execute(
+                    "SELECT 1 FROM bd_revocations WHERE tenant_id=? AND mandate_id=? AND kind='revoked'",
+                    (self.tenant_id, notice.mandate_id),
+                ).fetchone():
+                    raise TimingViolationError(f"Rule 6: Mandate '{notice.mandate_id}' is already permanently revoked")
                 chain = self._get_chain_mandates_in_tx(cur, notice.mandate_id)
                 allowed_revokers = {
                     pid
@@ -2346,6 +2588,8 @@ class BookedDelegationEnforcer:
                 if notice.revoker_id not in allowed_revokers:
                     raise AuthorityViolationError(f"Party '{notice.revoker_id}' cannot revoke mandate '{mandate.mandate_id}'")
                 rev_party = self._get_party_in_tx(cur, notice.revoker_id)
+                if rev_party["party_kind"] not in ACCOUNTABLE_PARTY_KINDS:
+                    raise AuthorityViolationError("Rule 6/12: Non-human/LLM party cannot issue revocation or suspension notices")
                 if not verify_domain_digest(
                     rev_party["public_key_hex"], DELEGATION_REVOCATION_DOMAIN, notice.digest_sha256(), notice.signature_hex
                 ):
@@ -2411,7 +2655,12 @@ class BookedDelegationEnforcer:
         )
         if discharge.mode == "settled" and mandate.require_external_receipt and not has_rec:
             raise AuthorityViolationError("Rule 11: Missing external execution receipt")
-        return str(act_row["owed_entry_id"]), int(act_row["owed_amount_minor"]), self.acct_escrow, False
+        has_inc = cur.execute(
+            "SELECT 1 FROM bd_incidents WHERE tenant_id=? AND action_id=?",
+            (self.tenant_id, discharge.action_id),
+        ).fetchone()
+        is_breach = bool(has_inc is not None or act_row["status"] in ("REVIEWED_FLAGGED", "HALTED"))
+        return str(act_row["owed_entry_id"]), int(act_row["owed_amount_minor"]), self.acct_escrow, is_breach
 
     def _resolve_discharge_target_in_tx(
         self, cur: sqlite3.Cursor, discharge: DischargeRecord, mandate: BookedMandate
@@ -2520,6 +2769,11 @@ class BookedDelegationEnforcer:
                         "UPDATE bd_actions SET status='DISCHARGED' WHERE tenant_id=? AND action_id=?",
                         (self.tenant_id, discharge.action_id),
                     )
+                else:
+                    cur.execute(
+                        "UPDATE bd_actions SET status='DISCHARGED_BREACH' WHERE tenant_id=? AND action_id=?",
+                        (self.tenant_id, discharge.action_id),
+                    )
                 self.book._conn.execute("COMMIT;")
             except Exception:
                 self.book._rollback_quietly()
@@ -2547,10 +2801,13 @@ class BookedDelegationEnforcer:
             query_dt = _parse_iso_utc(at_iso) if at_iso is not None else self._clock().astimezone(timezone.utc)
             query_iso = _format_utc_iso(query_dt)
 
-            act_row = cur.execute(
-                "SELECT activated_at FROM bd_activations WHERE tenant_id=? AND mandate_id=?",
-                (self.tenant_id, mandate_id),
-            ).fetchone()
+            act_rows = [
+                cur.execute(
+                    "SELECT activated_at FROM bd_activations WHERE tenant_id=? AND mandate_id=?",
+                    (self.tenant_id, m.mandate_id),
+                ).fetchone()
+                for m in chain
+            ]
             active_revs = self._active_chain_revocations_in_tx(cur, chain, query_dt)
             rev_kind = (
                 "revoked"
@@ -2562,7 +2819,7 @@ class BookedDelegationEnforcer:
                 (self.tenant_id, mandate_id),
             ).fetchone()["c"]
             open_actions = cur.execute(
-                "SELECT COUNT(*) AS c FROM bd_actions WHERE tenant_id=? AND mandate_id=? AND status NOT IN ('DISCHARGED', 'HALTED')",
+                "SELECT COUNT(*) AS c FROM bd_actions WHERE tenant_id=? AND mandate_id=? AND status NOT IN ('DISCHARGED', 'DISCHARGED_BREACH', 'HALTED')",
                 (self.tenant_id, mandate_id),
             ).fetchone()["c"]
             discharged_cnt = cur.execute(
@@ -2571,7 +2828,7 @@ class BookedDelegationEnforcer:
             ).fetchone()["c"]
 
             before_window = any(query_dt < _parse_iso_utc(m.valid_from) for m in chain)
-            not_activated = act_row is None or query_dt < _parse_iso_utc(act_row["activated_at"])
+            not_activated = any(r is None or query_dt < _parse_iso_utc(r["activated_at"]) for r in act_rows)
             is_revoked = rev_kind is not None
             is_expired = any(query_dt > _parse_iso_utc(m.valid_until) for m in chain)
             is_completed = discharged_cnt >= mandate.limits.max_total_actions and open_actions == 0
@@ -2610,8 +2867,74 @@ class BookedDelegationEnforcer:
                 active_chain=tuple(m.mandate_id for m in reversed(chain)),
             )
 
+    def _verify_book_to_sidecar_counts_in_tx(
+        self, cur: sqlite3.Cursor, entry_reasons: Dict[str, Dict[str, Any]]
+    ) -> List[str]:
+        """Reverse parity check (entries -> sidecar): deleting sidecar rows cannot hide history."""
+        errors: List[str] = []
+        stage_to_table = (
+            ("ISSUED", "bd_mandates", "book_entry_id"),
+            ("ACTIVATED", "bd_activations", "book_entry_id"),
+            ("ACTION_LEASED", "bd_actions", "owed_entry_id"),
+            ("EXECUTED", "bd_receipts", "book_entry_id"),
+            ("REVIEWED", "bd_reviews", "book_entry_id"),
+            ("REVOKED", "bd_revocations", "book_entry_id"),
+            ("SUSPENDED", "bd_revocations", "book_entry_id"),
+            ("DISCHARGED", "bd_discharges", "book_entry_id"),
+            ("BREACH_INCIDENT", "bd_incidents", "owed_entry_id"),
+        )
+        for stage, table, col in stage_to_table:
+            book_ids = {eid for eid, r in entry_reasons.items() if r.get("stage") == stage}
+            sidecar_ids = {
+                str(r[col])
+                for r in cur.execute(f"SELECT {col} FROM {table} WHERE tenant_id=?", (self.tenant_id,)).fetchall()
+            }
+            missing = sorted(book_ids - sidecar_ids)
+            if missing:
+                errors.append(f"Reverse parity failure: BookV2 {stage} entries missing from {table}: {missing}")
+        return errors
+
+    def _verify_delegation_signatures_in_tx(self, cur: sqlite3.Cursor) -> List[str]:
+        """Re-verify detached Ed25519 signatures on all delegation-layer records."""
+        errors: List[str] = []
+        pubs = {
+            str(r["party_id"]): str(r["public_key_hex"])
+            for r in cur.execute("SELECT party_id, public_key_hex FROM bd_parties WHERE tenant_id=?", (self.tenant_id,)).fetchall()
+        }
+        for r in cur.execute("SELECT mandate_id, payload_json, signatures_json FROM bd_mandates WHERE tenant_id=?", (self.tenant_id,)):
+            digest = _sha256_hex(r["payload_json"])
+            sigs = json.loads(r["signatures_json"])
+            if not sigs:
+                errors.append(f"Unsigned mandate '{r['mandate_id']}'")
+            for pid, sig_hex in sigs.items():
+                if not verify_domain_digest(pubs.get(pid, ""), DELEGATION_MANDATE_DOMAIN, digest, sig_hex):
+                    errors.append(f"Invalid mandate signature by '{pid}' on '{r['mandate_id']}'")
+
+        signed_tables = (
+            ("bd_activations", "mandate_id", "signer_id", DELEGATION_ACTIVATION_DOMAIN),
+            ("bd_receipts", "action_id", "tool_party_id", DELEGATION_TOOL_RECEIPT_DOMAIN),
+            ("bd_reviews", "review_id", "reviewer_id", DELEGATION_REVIEW_DOMAIN),
+            ("bd_revocations", "revocation_id", "revoker_id", DELEGATION_REVOCATION_DOMAIN),
+            ("bd_discharges", "discharge_id", "discharger_id", DELEGATION_DISCHARGE_DOMAIN),
+        )
+        for table, id_col, signer_key, domain in signed_tables:
+            for r in cur.execute(f"SELECT {id_col}, payload_json, signature_hex FROM {table} WHERE tenant_id=?", (self.tenant_id,)):
+                payload = json.loads(r["payload_json"])
+                signer = str(payload.get(signer_key, ""))
+                if not verify_domain_digest(pubs.get(signer, ""), domain, _sha256_hex(r["payload_json"]), r["signature_hex"]):
+                    errors.append(f"Invalid Ed25519 signature on {table}['{r[id_col]}']")
+
+        for r in cur.execute("SELECT action_id, approval_json FROM bd_actions WHERE tenant_id=? AND approval_json IS NOT NULL", (self.tenant_id,)):
+            env = json.loads(r["approval_json"])
+            payload = env.get("payload", {})
+            signer = str(payload.get("reviewer_id", ""))
+            digest = _sha256_hex(_canonical_json_dumps(payload))
+            if not verify_domain_digest(pubs.get(signer, ""), DELEGATION_APPROVAL_DOMAIN, digest, str(env.get("signature_hex", ""))):
+                errors.append(f"Invalid ReleaseApproval Ed25519 signature on bd_actions['{r['action_id']}']")
+        return errors
+
     def _verify_sidecar_parity_in_tx(self, cur: sqlite3.Cursor) -> List[str]:
-        """Cross-check sidecar tables against hash-chained BookV2 entries to catch out-of-band SQLite tampering."""
+        """Bidirectional parity + Ed25519 signature verification across BookV2 and all delegation sidecar tables."""
         errors: List[str] = []
         entry_reasons: Dict[str, Dict[str, Any]] = {}
         for row in cur.execute("SELECT entry_id, canonical_json FROM entries WHERE tenant_id=?", (self.tenant_id,)):
@@ -2644,6 +2967,9 @@ class BookedDelegationEnforcer:
             for row in cur.execute(f"SELECT {id_col}, {link_col} FROM {table} WHERE tenant_id=?", (self.tenant_id,)):
                 if row[link_col] not in entry_reasons:
                     errors.append(f"Missing BookV2 link on {table}['{row[id_col]}']")
+
+        errors.extend(self._verify_book_to_sidecar_counts_in_tx(cur, entry_reasons))
+        errors.extend(self._verify_delegation_signatures_in_tx(cur))
         return errors
 
     @staticmethod
@@ -2658,7 +2984,7 @@ class BookedDelegationEnforcer:
         ]
 
     def audit_book(self, protected_tools: Sequence[CapabilityProtectedTool] = ()) -> Dict[str, Any]:
-        """Full deterministic replay: BookV2 integrity + sidecar parity + external checkpoint + 1:1 tool off-the-books cross-check."""
+        """Full deterministic replay: BookV2 integrity + bidirectional sidecar & signature parity + fail-closed checkpoint + tool cross-check."""
         book_report = self.book.verify_book()
         with self.book._lock:
             cur = self.book._conn.cursor()
@@ -2677,16 +3003,22 @@ class BookedDelegationEnforcer:
 
         checkpoint_ok = True
         checkpoint_seq = None
-        if self.checkpoint_verifier is not None and self.checkpoint_verifier.latest is not None:
+        if self.checkpoint_verifier is not None:
             latest = self.checkpoint_verifier.latest
-            assert latest is not None
-            checkpoint_seq = latest.seq_no
-            checkpoint_ok = (latest.seq_no == book_report.entry_count and latest.tip_chain_hash == book_report.head_chain_hash)
+            if latest is None:
+                checkpoint_ok = (book_report.entry_count == 0)
+            else:
+                checkpoint_seq = latest.seq_no
+                checkpoint_ok = (latest.seq_no == book_report.entry_count and latest.tip_chain_hash == book_report.head_chain_hash)
 
         action_standing: Dict[str, str] = {}
         for a in actions:
             st = a["status"]
-            action_standing[a["action_id"]] = "RED" if st == "DISCHARGED" else ("GREY" if st in ("HALTED", "REVIEWED_FLAGGED") else "EMPTY")
+            action_standing[a["action_id"]] = (
+                "RED"
+                if st == "DISCHARGED"
+                else ("GREY" if st in ("HALTED", "REVIEWED_FLAGGED", "DISCHARGED_BREACH") else "EMPTY")
+            )
         for inc in incidents:
             action_standing[inc["action_id"]] = "CONFLICT"
 

@@ -24,6 +24,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
@@ -1438,3 +1439,565 @@ def test_cto_fix4_audit_book_flags_breach_all_ok_false_and_detects_sidecar_sqlit
     assert audit_tampered["ledger_integrity_ok"] is False
     assert audit_tampered["all_ok"] is False
     assert any("bd_mandates['m-audit-cto']" in err for err in audit_tampered["sidecar_errors"])
+
+
+def test_council_p0_1_revocation_resurrection_blocked_and_llm_cannot_revoke():
+    w = _setup_world()
+    enforcer: BookedDelegationEnforcer = w["enforcer"]
+    clock: FakeClock = w["clock"]
+    parent = _make_llm_mandate(
+        w,
+        mandate_id="m-res-parent",
+        allow_subdelegation=True,
+        max_subdelegation_depth=1,
+        review_gates=(),
+    )
+    enforcer.issue_mandate(parent, ledger_signer=w["enforcer_kp"])
+    clock.advance(minutes=2)
+    _activate_llm(w, parent)
+
+    child = _make_llm_mandate(
+        w,
+        mandate_id="m-res-child",
+        parent_mandate_id="m-res-parent",
+        delegator_id="llm.dash",
+        delegate_id="agent.subworker",
+        delegate_type="agent_system",
+        review_gates=(),
+        signers=(w["dash"], w["christopher"]),
+    )
+    enforcer.issue_mandate(child, ledger_signer=w["enforcer_kp"])
+    _activate_llm(w, child)
+
+    # Principal permanently revokes child at t1
+    rev1 = RevocationNotice(
+        revocation_id="rev-perm-1",
+        mandate_id="m-res-child",
+        revoker_id="christopher",
+        kind="revoked",
+        reason="Permanent stop",
+        effective_at=clock().isoformat().replace("+00:00", "Z"),
+    ).with_signature(w["christopher"])
+    enforcer.revoke_or_suspend(rev1, ledger_signer=w["enforcer_kp"])
+
+    # LLM delegator cannot issue a revocation/suspension notice to mask permanent revocation
+    clock.advance(seconds=1)
+    llm_future = RevocationNotice(
+        revocation_id="rev-llm-mask",
+        mandate_id="m-res-child",
+        revoker_id="llm.dash",
+        kind="suspended",
+        reason="Try to resurrect until 2099",
+        effective_at="2099-01-01T00:00:00Z",
+    ).with_signature(w["dash"])
+    with pytest.raises((TimingViolationError, AuthorityViolationError)):
+        enforcer.revoke_or_suspend(llm_future, ledger_signer=w["enforcer_kp"])
+
+    # Even if principal tries adding a second future-dated notice, permanent revocation cannot be masked
+    prin_future = RevocationNotice(
+        revocation_id="rev-prin-mask",
+        mandate_id="m-res-child",
+        revoker_id="christopher",
+        kind="suspended",
+        reason="Future suspension",
+        effective_at="2099-01-01T00:00:00Z",
+    ).with_signature(w["christopher"])
+    with pytest.raises(TimingViolationError, match="already permanently revoked"):
+        enforcer.revoke_or_suspend(prin_future, ledger_signer=w["enforcer_kp"])
+
+    # Even if a suspended mandate gets a second future-dated notice, earlier effective suspension still blocks!
+    m_susp = _make_llm_mandate(w, mandate_id="m-susp-order", review_gates=())
+    enforcer.issue_mandate(m_susp, ledger_signer=w["enforcer_kp"])
+    _activate_llm(w, m_susp)
+    enforcer.revoke_or_suspend(
+        RevocationNotice(
+            revocation_id="susp-now",
+            mandate_id="m-susp-order",
+            revoker_id="christopher",
+            kind="suspended",
+            reason="Pause immediately",
+            effective_at=clock().isoformat().replace("+00:00", "Z"),
+        ).with_signature(w["christopher"]),
+        ledger_signer=w["enforcer_kp"],
+    )
+    clock.advance(seconds=1)
+    enforcer.revoke_or_suspend(
+        RevocationNotice(
+            revocation_id="susp-2099",
+            mandate_id="m-susp-order",
+            revoker_id="christopher",
+            kind="suspended",
+            reason="Future follow-up",
+            effective_at="2099-01-01T00:00:00Z",
+        ).with_signature(w["christopher"]),
+        ledger_signer=w["enforcer_kp"],
+    )
+    p_blocked = ActionProposal(
+        action_id="act-resurrect-try",
+        mandate_id="m-susp-order",
+        actor_id="llm.dash",
+        proposed_action="draft_email",
+        tool_name="compute.run",
+        data_class="public",
+        counterparty="alice@example.org",
+        jurisdiction="CA-MB",
+        parameters_hash=_sha("res-p"),
+        artifact_hash=_sha("res-a"),
+        expected_external_effect="Should fail",
+        estimated_cost_minor=10,
+        runtime_model_id="dash-sonnet",
+        runtime_model_version="2026-12-15",
+        runtime_configuration_hash=m_susp.configuration_hash,
+        runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
+    )
+    with pytest.raises(TimingViolationError, match="suspended"):
+        enforcer.propose_and_mint_lease(p_blocked, enforcer_signer=w["enforcer_kp"])
+
+
+def test_council_p0_2_pre_revocation_release_approval_cannot_replay_as_escalation():
+    w = _setup_world()
+    enforcer: BookedDelegationEnforcer = w["enforcer"]
+    clock: FakeClock = w["clock"]
+    mail_sink: CapabilityProtectedMailSink = w["mail_sink"]
+
+    m = _make_llm_mandate(w, mandate_id="m-esc-replay", in_flight_policy="escalate", review_gates=("send_email",))
+    enforcer.issue_mandate(m, ledger_signer=w["enforcer_kp"])
+    clock.advance(minutes=2)
+    _activate_llm(w, m)
+
+    payload = canonical_mail_payload("alice@example.org", "Esc", "Body")
+    art = hashlib.sha256(payload).hexdigest()
+    ph = _sha("esc-p")
+    p = ActionProposal(
+        action_id="act-esc-1",
+        mandate_id=m.mandate_id,
+        actor_id="llm.dash",
+        proposed_action="send_email",
+        tool_name="mail.send",
+        data_class="business_correspondence",
+        counterparty="alice@example.org",
+        jurisdiction="CA-MB",
+        parameters_hash=ph,
+        artifact_hash=art,
+        expected_external_effect="Send",
+        estimated_cost_minor=10,
+        runtime_model_id="dash-sonnet",
+        runtime_model_version="2026-12-15",
+        runtime_configuration_hash=m.configuration_hash,
+        runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
+    )
+    pre_rev_approval = ReleaseApproval(
+        action_id="act-esc-1",
+        mandate_id=m.mandate_id,
+        reviewer_id="christopher",
+        proposed_action="send_email",
+        tool_name="mail.send",
+        counterparty="alice@example.org",
+        parameters_hash=ph,
+        artifact_hash=art,
+        estimated_cost_minor=10,
+        gate_decision="proceed",
+        approved_at=clock().isoformat().replace("+00:00", "Z"),
+    ).with_signature(w["christopher"])
+
+    tok = enforcer.propose_and_mint_lease(p, approval=pre_rev_approval, enforcer_signer=w["enforcer_kp"])
+    rec = mail_sink.send_mail(tok, recipient="alice@example.org", subject="Esc", body="Body", actual_cost_minor=10)
+
+    clock.advance(seconds=5)
+    enforcer.revoke_or_suspend(
+        RevocationNotice(
+            revocation_id="rev-esc-1",
+            mandate_id=m.mandate_id,
+            revoker_id="christopher",
+            kind="revoked",
+            reason="Revoke before receipt booking",
+            effective_at=clock().isoformat().replace("+00:00", "Z"),
+        ).with_signature(w["christopher"]),
+        ledger_signer=w["enforcer_kp"],
+    )
+
+    # Replaying Stage 4.4 pre-revocation ReleaseApproval as escalation_approval MUST FAIL!
+    with pytest.raises(AuthorityViolationError, match="Pre-revocation ReleaseApproval cannot be replayed"):
+        enforcer.record_execution_receipt(rec, escalation_approval=pre_rev_approval, ledger_signer=w["enforcer_kp"])
+
+    # Fresh post-revocation escalation approval SUCCEEDS and seals into BookV2
+    clock.advance(seconds=1)
+    post_rev_approval = ReleaseApproval(
+        action_id="act-esc-1",
+        mandate_id=m.mandate_id,
+        reviewer_id="christopher",
+        proposed_action="send_email",
+        tool_name="mail.send",
+        counterparty="alice@example.org",
+        parameters_hash=ph,
+        artifact_hash=art,
+        estimated_cost_minor=10,
+        gate_decision="proceed",
+        approved_at=clock().isoformat().replace("+00:00", "Z"),
+    ).with_signature(w["christopher"])
+    enforcer.record_execution_receipt(rec, escalation_approval=post_rev_approval, ledger_signer=w["enforcer_kp"])
+    assert enforcer.audit_book(protected_tools=(mail_sink,))["all_ok"] is True
+
+
+def test_council_p0_3_delegate_type_spoofing_llm_reviewer_and_tool_key_spoofing_blocked():
+    w = _setup_world()
+    enforcer: BookedDelegationEnforcer = w["enforcer"]
+    clock: FakeClock = w["clock"]
+
+    # Spoof LLM delegate as delegate_type="human" -> REFUSED!
+    spoof_del = _make_llm_mandate(w, mandate_id="m-spoof-human", delegate_id="llm.dash", delegate_type="human")
+    with pytest.raises(AuthorityViolationError, match="disagrees with registered party_kind"):
+        enforcer.issue_mandate(spoof_del, ledger_signer=w["enforcer_kp"])
+
+    # Assign LLM as reviewer_id -> REFUSED!
+    llm_rev = _make_llm_mandate(w, mandate_id="m-llm-rev", reviewer_id="llm.dash")
+    with pytest.raises(AuthorityViolationError, match="Release authority reviewer"):
+        enforcer.issue_mandate(llm_rev, ledger_signer=w["enforcer_kp"])
+
+    # Bind mail.send strictly to tool.mail -> receipt signed by tool.compute claiming mail.send REFUSED!
+    enforcer.bind_tool_party("mail.send", "tool.mail")
+    m_ok = _make_llm_mandate(w, mandate_id="m-tool-bind", review_gates=())
+    enforcer.issue_mandate(m_ok, ledger_signer=w["enforcer_kp"])
+    clock.advance(minutes=2)
+    _activate_llm(w, m_ok)
+
+    payload = canonical_mail_payload("alice@example.org", "Bind", "Test")
+    art = hashlib.sha256(payload).hexdigest()
+    p = ActionProposal(
+        action_id="act-bind-1",
+        mandate_id=m_ok.mandate_id,
+        actor_id="llm.dash",
+        proposed_action="send_email",
+        tool_name="mail.send",
+        data_class="business_correspondence",
+        counterparty="alice@example.org",
+        jurisdiction="CA-MB",
+        parameters_hash=_sha("bind-p"),
+        artifact_hash=art,
+        expected_external_effect="Send",
+        estimated_cost_minor=10,
+        runtime_model_id="dash-sonnet",
+        runtime_model_version="2026-12-15",
+        runtime_configuration_hash=m_ok.configuration_hash,
+        runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
+    )
+    tok = enforcer.propose_and_mint_lease(p, enforcer_signer=w["enforcer_kp"])
+    forged_tool_receipt = ExternalExecutionReceipt(
+        lease_id=tok.lease_id,
+        action_id="act-bind-1",
+        mandate_id=m_ok.mandate_id,
+        tool_name="mail.send",
+        tool_party_id="tool.compute",
+        tool_tx_id="wrong-tool-tx-1",
+        parameters_hash=_sha("bind-p"),
+        artifact_hash=art,
+        counterparty="alice@example.org",
+        actual_cost_minor=10,
+        result_hash=art,
+        executed_at=clock().isoformat().replace("+00:00", "Z"),
+    ).with_signature(w["compute_tool_kp"])
+    with pytest.raises(OffBooksBypassError, match="bound to 'tool.mail'"):
+        enforcer.record_execution_receipt(forged_tool_receipt, ledger_signer=w["enforcer_kp"])
+
+
+def test_council_p0_4_rule08_param_salt_and_cross_mandate_duplicate_plus_tool_min_cost():
+    w = _setup_world()
+    enforcer: BookedDelegationEnforcer = w["enforcer"]
+    clock: FakeClock = w["clock"]
+
+    parent = _make_llm_mandate(
+        w,
+        mandate_id="m-salt-parent",
+        allow_subdelegation=True,
+        max_subdelegation_depth=1,
+        max_total_actions=5,
+        max_actions_per_window=5,
+        review_gates=(),
+    )
+    enforcer.issue_mandate(parent, ledger_signer=w["enforcer_kp"])
+    clock.advance(minutes=2)
+    _activate_llm(w, parent)
+
+    child = _make_llm_mandate(
+        w,
+        mandate_id="m-salt-child",
+        parent_mandate_id="m-salt-parent",
+        delegator_id="llm.dash",
+        delegate_id="agent.subworker",
+        delegate_type="agent_system",
+        max_total_actions=3,
+        max_actions_per_window=3,
+        review_gates=(),
+        signers=(w["dash"], w["christopher"]),
+    )
+    enforcer.issue_mandate(child, ledger_signer=w["enforcer_kp"])
+    _activate_llm(w, child)
+
+    payload = canonical_mail_payload("alice@example.org", "Invoice", "Pay $50")
+    art = hashlib.sha256(payload).hexdigest()
+    p1 = ActionProposal(
+        action_id="salt-1",
+        mandate_id="m-salt-parent",
+        actor_id="llm.dash",
+        proposed_action="send_email",
+        tool_name="mail.send",
+        data_class="business_correspondence",
+        counterparty="alice@example.org",
+        jurisdiction="CA-MB",
+        parameters_hash=_sha("salt-A"),
+        artifact_hash=art,
+        expected_external_effect="Send",
+        estimated_cost_minor=20,
+        runtime_model_id="dash-sonnet",
+        runtime_model_version="2026-12-15",
+        runtime_configuration_hash=parent.configuration_hash,
+        runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
+    )
+    tok = enforcer.propose_and_mint_lease(p1, enforcer_signer=w["enforcer_kp"])
+
+    # Attack A: Same email under fresh action_id + different parameters_hash salt -> BLOCKED!
+    p_salt = ActionProposal(
+        action_id="salt-2",
+        mandate_id="m-salt-parent",
+        actor_id="llm.dash",
+        proposed_action="send_email",
+        tool_name="mail.send",
+        data_class="business_correspondence",
+        counterparty="alice@example.org",
+        jurisdiction="CA-MB",
+        parameters_hash=_sha("salt-B-BYPASS"),
+        artifact_hash=art,
+        expected_external_effect="Send",
+        estimated_cost_minor=20,
+        runtime_model_id="dash-sonnet",
+        runtime_model_version="2026-12-15",
+        runtime_configuration_hash=parent.configuration_hash,
+        runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
+    )
+    with pytest.raises(DuplicateActionError, match="Duplicate action refused"):
+        enforcer.propose_and_mint_lease(p_salt, enforcer_signer=w["enforcer_kp"])
+
+    # Attack B: Same email re-submitted under child sub-mandate of same root lineage -> BLOCKED!
+    p_cross = ActionProposal(
+        action_id="salt-3-child",
+        mandate_id="m-salt-child",
+        actor_id="agent.subworker",
+        proposed_action="send_email",
+        tool_name="mail.send",
+        data_class="business_correspondence",
+        counterparty="alice@example.org",
+        jurisdiction="CA-MB",
+        parameters_hash=_sha("salt-C"),
+        artifact_hash=art,
+        expected_external_effect="Send",
+        estimated_cost_minor=20,
+        runtime_model_id="dash-sonnet",
+        runtime_model_version="2026-12-15",
+        runtime_configuration_hash=child.configuration_hash,
+        runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
+    )
+    with pytest.raises(DuplicateActionError, match="Duplicate action refused"):
+        enforcer.propose_and_mint_lease(p_cross, enforcer_signer=w["enforcer_kp"])
+
+    # Attack C: Metered tool rejects caller passing actual_cost_minor=0 below min_cost_minor=10
+    metered_sink = CapabilityProtectedMailSink(
+        w["mail_tool_kp"],
+        w["enforcer_kp"].public_key_hex,
+        clock=clock,
+        min_cost_minor=10,
+    )
+    try:
+        with pytest.raises(OffBooksBypassError, match="below tool metered minimum"):
+            metered_sink.send_mail(tok, recipient="alice@example.org", subject="Invoice", body="Pay $50", actual_cost_minor=0)
+    finally:
+        metered_sink.close()
+
+
+def test_council_p0_5_subdelegation_depth_escalation_reviewer_swap_and_unactivated_parent_blocked():
+    w = _setup_world()
+    enforcer: BookedDelegationEnforcer = w["enforcer"]
+    clock: FakeClock = w["clock"]
+
+    parent = _make_llm_mandate(
+        w,
+        mandate_id="m-sub-parent",
+        allow_subdelegation=True,
+        max_subdelegation_depth=1,
+        review_gates=(),
+    )
+    enforcer.issue_mandate(parent, ledger_signer=w["enforcer_kp"])
+    clock.advance(minutes=2)
+
+    # Child trying to escalate max_subdelegation_depth -> REFUSED!
+    bad_depth = _make_llm_mandate(
+        w,
+        mandate_id="m-sub-bad-depth",
+        parent_mandate_id="m-sub-parent",
+        delegator_id="llm.dash",
+        delegate_id="agent.subworker",
+        delegate_type="agent_system",
+        allow_subdelegation=True,
+        max_subdelegation_depth=5,
+        review_gates=(),
+        signers=(w["dash"], w["christopher"]),
+    )
+    with pytest.raises(AuthorityViolationError, match="max_subdelegation_depth"):
+        enforcer.issue_mandate(bad_depth, ledger_signer=w["enforcer_kp"])
+
+    # Child trying to swap reviewer_id to outside human -> REFUSED!
+    bad_rev = _make_llm_mandate(
+        w,
+        mandate_id="m-sub-bad-rev",
+        parent_mandate_id="m-sub-parent",
+        delegator_id="llm.dash",
+        delegate_id="agent.subworker",
+        delegate_type="agent_system",
+        reviewer_id="christopher.reviewer",
+        review_gates=(),
+        signers=(w["dash"], w["christopher"]),
+    )
+    with pytest.raises(AuthorityViolationError, match="reassign release authority"):
+        enforcer.issue_mandate(bad_rev, ledger_signer=w["enforcer_kp"])
+
+    # Valid child activated while PARENT is NOT activated -> execution REFUSED & authority_at is BEFORE!
+    child = _make_llm_mandate(
+        w,
+        mandate_id="m-sub-unact-parent-child",
+        parent_mandate_id="m-sub-parent",
+        delegator_id="llm.dash",
+        delegate_id="agent.subworker",
+        delegate_type="agent_system",
+        review_gates=(),
+        signers=(w["dash"], w["christopher"]),
+    )
+    enforcer.issue_mandate(child, ledger_signer=w["enforcer_kp"])
+    _activate_llm(w, child)
+
+    assert enforcer.authority_at("m-sub-unact-parent-child").phase == "BEFORE"
+    p_child = ActionProposal(
+        action_id="act-unact-parent",
+        mandate_id="m-sub-unact-parent-child",
+        actor_id="agent.subworker",
+        proposed_action="draft_email",
+        tool_name="compute.run",
+        data_class="public",
+        counterparty="alice@example.org",
+        jurisdiction="CA-MB",
+        parameters_hash=_sha("up-p"),
+        artifact_hash=_sha("up-a"),
+        expected_external_effect="Fail",
+        estimated_cost_minor=5,
+        runtime_model_id="dash-sonnet",
+        runtime_model_version="2026-12-15",
+        runtime_configuration_hash=child.configuration_hash,
+        runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
+    )
+    with pytest.raises(AuthorityViolationError, match="has not been bound and activated"):
+        enforcer.propose_and_mint_lease(p_child, enforcer_signer=w["enforcer_kp"])
+
+
+def test_council_p0_6_rule10_incident_review_preserved_reverse_sidecar_deletion_and_fail_closed_checkpoint(tmp_path: Path):
+    w = _setup_world(tmp_path=tmp_path)
+    enforcer: BookedDelegationEnforcer = w["enforcer"]
+    clock: FakeClock = w["clock"]
+    tool: CapabilityProtectedTool = w["compute_tool"]
+
+    m = _make_llm_mandate(w, mandate_id="m-p06", review_gates=())
+    enforcer.issue_mandate(m, ledger_signer=w["enforcer_kp"])
+    clock.advance(minutes=2)
+    _activate_llm(w, m)
+
+    raw = b"bad-deliverable"
+    p = ActionProposal(
+        action_id="act-p06-inc",
+        mandate_id=m.mandate_id,
+        actor_id="llm.dash",
+        proposed_action="draft_email",
+        tool_name="compute.run",
+        data_class="public",
+        counterparty="alice@example.org",
+        jurisdiction="CA-MB",
+        parameters_hash=_sha("p06-p"),
+        artifact_hash=hashlib.sha256(raw).hexdigest(),
+        expected_external_effect="Run",
+        estimated_cost_minor=10,
+        runtime_model_id="dash-sonnet",
+        runtime_model_version="2026-12-15",
+        runtime_configuration_hash=m.configuration_hash,
+        runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
+    )
+    tok = enforcer.propose_and_mint_lease(p, enforcer_signer=w["enforcer_kp"])
+    rec = tool.invoke(tok, raw, actual_cost_minor=10)
+    enforcer.record_execution_receipt(rec, ledger_signer=w["enforcer_kp"])
+
+    # Review opens an incident -> records bd_incidents row and blocks second review overwrite
+    enforcer.record_review(
+        ReviewRecord(
+            review_id="rev-p06-inc",
+            action_id="act-p06-inc",
+            mandate_id=m.mandate_id,
+            reviewer_id="christopher",
+            outcome="incident_opened",
+            inspection_performed=True,
+            inspection_evidence_hash=rec.result_hash,
+            notes="Unauthorized text discovered on review",
+            reviewed_at=clock().isoformat().replace("+00:00", "Z"),
+        ).with_signature(w["christopher"]),
+        ledger_signer=w["enforcer_kp"],
+    )
+    with pytest.raises(AuthorityViolationError, match="Cannot overwrite terminal/flagged"):
+        enforcer.record_review(
+            ReviewRecord(
+                review_id="rev-p06-launder",
+                action_id="act-p06-inc",
+                mandate_id=m.mandate_id,
+                reviewer_id="christopher",
+                outcome="accepted",
+                inspection_performed=True,
+                inspection_evidence_hash=rec.result_hash,
+                notes="Overwrite to accepted",
+                reviewed_at=clock().isoformat().replace("+00:00", "Z"),
+            ).with_signature(w["christopher"]),
+            ledger_signer=w["enforcer_kp"],
+        )
+
+    # Discharging via forgiven MUST preserve breach and keep CONFLICT standing (never RED!)
+    dis = enforcer.discharge_action(
+        DischargeRecord(
+            discharge_id="dis-p06-forg",
+            action_id="act-p06-inc",
+            mandate_id=m.mandate_id,
+            discharger_id="christopher",
+            mode="forgiven",
+            reason="Discharged after remediation; incident remains permanently on book",
+            discharged_at=clock().isoformat().replace("+00:00", "Z"),
+        ).with_signature(w["christopher"]),
+        ledger_signer=w["enforcer_kp"],
+    )
+    assert dis["breach_preserved"] is True
+    audit1 = enforcer.audit_book(protected_tools=(tool,))
+    assert audit1["incidents_count"] == 1
+    assert audit1["breach_free"] is False
+    assert audit1["action_carroll_standing"]["act-p06-inc"] == "CONFLICT"
+
+    # Fail-closed checkpoint_ok: empty verifier attached to non-empty book MUST fail checkpoint_ok!
+    pub_fp = hashlib.sha256(bytes.fromhex(w["enforcer_kp"].public_key_hex)).hexdigest()
+    empty_verifier = ExternalCheckpointVerifier(pub_fp, pinned_gate_public_key_hex=w["enforcer_kp"].public_key_hex)
+    enforcer.checkpoint_verifier = empty_verifier
+    audit_empty_cp = enforcer.audit_book(protected_tools=(tool,))
+    assert audit_empty_cp["checkpoint_ok"] is False
+    assert audit_empty_cp["all_ok"] is False
+    empty_verifier.close()
+
+    # Trigger blocks direct DELETE on bd_actions; dropping trigger & deleting row caught by reverse parity!
+    with pytest.raises(sqlite3.DatabaseError, match="DELETE forbidden"):
+        enforcer.book._conn.execute("DELETE FROM bd_actions WHERE action_id='act-p06-inc'")
+    conn = sqlite3.connect(tmp_path / "delegation.db")
+    conn.execute("DROP TRIGGER bd_actions_no_delete")
+    conn.execute("DELETE FROM bd_actions WHERE action_id='act-p06-inc'")
+    conn.commit()
+    conn.close()
+
+    audit_del = enforcer.audit_book(protected_tools=(tool,))
+    assert audit_del["sidecar_parity_ok"] is False
+    assert any("Reverse parity failure" in err for err in audit_del["sidecar_errors"])

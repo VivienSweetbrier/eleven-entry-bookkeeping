@@ -44,6 +44,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -352,6 +353,7 @@ class ExternalCheckpointVerifier:
             k: v.lower() for k, v in (party_public_keys or {}).items()
         }
         self.require_entry_signatures = bool(require_entry_signatures)
+        self._lock = threading.RLock()
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -366,6 +368,7 @@ class ExternalCheckpointVerifier:
 
     def _init_db(self) -> None:
         cur = self._conn.cursor()
+        cur.execute("PRAGMA busy_timeout=5000;")
         if self.db_path != ":memory:":
             cur.execute("PRAGMA journal_mode=WAL;")
         cur.execute("PRAGMA synchronous=FULL;")
@@ -449,11 +452,13 @@ class ExternalCheckpointVerifier:
             )
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     @property
     def latest(self) -> Optional[CheckpointAnchor]:
-        return self._history[-1] if self._history else None
+        with self._lock:
+            return self._history[-1] if self._history else None
 
     def submit_checkpoint(
         self,
@@ -466,6 +471,14 @@ class ExternalCheckpointVerifier:
         Fails closed when `require_chain_proof=True` (default) and `anchor.seq_no > prev_seq`
         without a complete forward `entry_chain_proof` slice reaching `anchor.tip_chain_hash`.
         """
+        with self._lock:
+            return self._submit_checkpoint_locked(anchor, entry_chain_proof)
+
+    def _submit_checkpoint_locked(
+        self,
+        anchor: CheckpointAnchor,
+        entry_chain_proof: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         if anchor.gate_pubkey_sha256.lower() != self.pinned_gate_pubkey_sha256:
             raise Rejected("ExternalVerifier: Gate public-key fingerprint mismatch")
 

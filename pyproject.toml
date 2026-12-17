@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eleven-entry-bookkeeping"
-version = "2.1.0"
-description = "Deterministic Eleven-Entry Bookkeeping (Axis 11 = forgiveness): Zero-custody Ed25519 + SQLite WAL ledger, multi-hop capability-attenuating DelegationMandates, NIST FIPS 205 SLH-DSA post-quantum agility, and Cathedral v0.2 / CGA-001 Governance Debt adapter."
+version = "2.2.0"
+description = "Deterministic Eleven-Entry Bookkeeping (Axis 11 = forgiveness): Zero-custody Ed25519 + SQLite WAL ledger, Booked Delegation 12-rule runtime + §9.1 capability gateway, multi-hop capability-attenuating DelegationMandates, NIST FIPS 205 SLH-DSA post-quantum agility, and Cathedral v0.2 / CGA-001 Governance Debt adapter."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "AGPL-3.0-or-later"}
@@ -21,6 +21,9 @@ dev = [
   "pytest>=8.0.0",
 ]
 
+[project.scripts]
+booked-delegation-demo = "demo_booked_delegation:main"
+
 [tool.setuptools]
 py-modules = [
   "ledger",
@@ -29,8 +32,10 @@ py-modules = [
   "pq_slh_dsa_fips205",
   "pq_ledger_v2",
   "cathedral_11e_adapter",
+  "booked_delegation",
   "demo",
   "demo_cathedral_11e",
+  "demo_booked_delegation",
 ]
 
 [tool.pytest.ini_options]

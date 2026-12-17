@@ -3,14 +3,15 @@
 BOOKED DELEGATION LIVE CLI DEMO (`demo_booked_delegation.py`)
 =============================================================
 Executes the full `11d-delegation.md` §8 Delegated Email worked example followed by
-a 6-attack adversarial gauntlet proving live enforcement of:
+a 6-attack live adversarial gauntlet proving runtime enforcement of:
   1. §2 Five-Seat Before/During/After Authority Tracking
-  2. Rule 2/6 Clock Backdating & Expiry Rejection
-  3. Rule 2/5 Cumulative Budget & Rate Cap Rejection
-  4. Rule 8 Duplicate Execution Rejection under Fresh action_ids
-  5. Rule 4 One-Byte Payload / Recipient Swap Rejection
-  6. §9.1 Zero-Ambient-Authority Off-the-Books Tool Bypass Rejection
-  7. Rule 10/12 LLM Self-Forgiveness & Non-Human Accountability Rejection
+  2. §9.1 Zero-Ambient-Authority Off-the-Books Tool Bypass Rejection
+  3. §9.1 Single-Use Capability Token Replay Rejection
+  4. Rule 2 Monotonic Server Clock Regression Rejection
+  5. Rule 8 Fresh-ID & Fresh-Key Semantic Duplicate Rejection
+  6. Rule 2 Cumulative Budget Cap Rejection
+  7. Rule 12 Non-Human Accountability Rejection
+(Full 12-rule + P0 regression coverage lives in `tests/test_booked_delegation.py`.)
 """
 
 from __future__ import annotations
@@ -423,12 +424,16 @@ def main() -> int:
     audit = enforcer.audit_book(protected_tools=(mail_sink,))
     print("\n=== 3. CRYPTOGRAPHIC AUDIT SUMMARY ===")
     print(f"  BookV2 Verified  : {audit['book_v2_ok']} ({audit['book_v2_entries']} chained entries)")
+    print(f"  Sidecar Parity   : {audit['sidecar_parity_ok']} (errors={len(audit['sidecar_errors'])})")
     print(f"  Ext Checkpoint   : {audit['checkpoint_ok']} (seq_no={audit['checkpoint_seq_no']})")
     print(f"  Off-the-Books    : clean={audit['off_the_books_clean']} (unreceipted={len(audit['unreceipted_tool_calls'])})")
     print(f"  Audit SHA-256    : {audit['audit_sha256'][:16]}...")
     assert audit["all_ok"] is True
     assert len(blocked) == 6
-    print("\nBOOKED_DELEGATION_DEMO_VERDICT: ALL_12_RULES_AND_SEC9_GATEWAY_ENFORCED=True")
+    mail_sink.close()
+    enforcer.close()
+    verifier.close()
+    print("\nBOOKED_DELEGATION_DEMO_VERDICT: SIX_ATTACK_GAUNTLET_AND_SEC9_GATEWAY_ENFORCED=True")
     return 0
 
 
