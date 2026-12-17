@@ -40,7 +40,7 @@ import sys
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -765,10 +765,20 @@ class FrancotropeBook(lv2.BookV2):
 
         return expected_mandant
 
-    def post_francotrope(self, fe: FrancotropeEntry) -> Dict[str, Any]:
+    def post_francotrope(
+        self,
+        fe: FrancotropeEntry,
+        *,
+        pre_validate_in_tx: Optional[Callable[[sqlite3.Cursor], None]] = None,
+        on_before_commit: Optional[Callable[[sqlite3.Cursor, Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
         """
         Validate all 11 canonical axes PLUS cryptographic chains of delegation (`Mandat`)
         and append atomically to the SQLite WAL book.
+
+        Optional transactional hooks (`pre_validate_in_tx`, `on_before_commit`) run inside
+        the exact same `BEGIN IMMEDIATE ... COMMIT` boundary so sidecar tables (such as
+        Cathedral's nonce registry) never suffer split-transaction crash windows.
         """
         if not isinstance(fe, FrancotropeEntry):
             raise Rejected("Expected a FrancotropeEntry instance")
@@ -779,6 +789,8 @@ class FrancotropeBook(lv2.BookV2):
             self._begin_immediate()
             try:
                 cur = self._conn.cursor()
+                if pre_validate_in_tx is not None:
+                    pre_validate_in_tx(cur)
                 # Check duplicate ID
                 if (
                     cur.execute(
@@ -1078,8 +1090,7 @@ class FrancotropeBook(lv2.BookV2):
                             ),
                         )
 
-                self._conn.execute("COMMIT;")
-                return {
+                result = {
                     "seq_no": seq_no,
                     "entry_id": e.entry_id,
                     "receipt_sha256": receipt_hex,
@@ -1087,6 +1098,10 @@ class FrancotropeBook(lv2.BookV2):
                     "chain_hash": chain_hash,
                     "crosswalk": NF11_ACCOUNTING_CROSSWALK[fe.crosswalk_code],
                 }
+                if on_before_commit is not None:
+                    on_before_commit(cur, result)
+                self._conn.execute("COMMIT;")
+                return result
             except Exception:
                 self._rollback_quietly()
                 raise

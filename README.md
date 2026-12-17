@@ -66,7 +66,8 @@ Designed to match Cathedral's (`cathedralgov.com`) exact `Python + cryptography 
 
 - `ledger_v2.py` — Production Eleven-Entry engine (`BookV2`, `EntryV2`, `PartyKeypair`, `Scrypt + AES-256-GCM` offline key backup ritual).
 - `nf11_francotrope.py` — `FrancotropeBook` & `DelegationMandate` chains + 4-standard (`SYSCOHADA` / `CPA-IGRF` / `OQLF` / `PCG`) accounting crosswalk.
-- `cathedral_11e_adapter.py` & `demo_cathedral_11e.py` — Cathedral `v0.2` + `CGA-001` sidecar adapter and live CLI walkthrough.
+- `cathedral_11e_adapter.py` & `demo_cathedral_11e.py` — Cathedral `v0.2` + `CGA-001` sidecar adapter (atomic single-tx nonce/quota commits, conserved variable-cost settlements, authenticated persistent checkpoints, and structured Axis-7 premise provenance) and live CLI walkthrough.
+- `ADDENDUM_CATHEDRAL_VASS_DUALITY.md` & `tests/test_cathedral_vass_joint.py` — Joint **Cathedral $\dashv$ Eleven-Entry $\times$ VASS** duality specification, Petri-net conservation proof ($\mathcal{N}_{\text{C11}}$, 6 linear place-invariants), Seam Hazards `H1–H5` regression suite, VASS tests `V1–V3`, and the 5-Shot Split-Key Joint Handshake Protocol.
 - `pq_ledger_v2.py` & `pq_slh_dsa_fips205.py` — Axis-9 crypto-agile Post-Quantum hybrid upgrade (`Ed25519 + NIST FIPS 205 SLH-DSA-SHA2-128f`, NIST ACVP KAT verified).
 - `ledger.py` & `demo.py` — Minimal zero-dependency stdlib v1 proof of concept.
 - `eleven-entry-bookkeeping-whitepaper.md` — Normative specification & architecture paper.

@@ -12,38 +12,45 @@ Bridges Cathedral's (`cathedralgov.com`) three-phase execution pipeline
 with Sweetbrier Eleven-Entry Bookkeeping v2 (`ledger_v2.py` + `nf11_francotrope.py`):
 
   1. Seam 1 — Pre-Execution Admissibility (`ActionOpProposal` -> `Axis 11 = "owed"`):
-       - Verifies multi-hop Ed25519 `DelegationMandate` chains (`principal -> service -> agent`)
-         with strict monotonic capability attenuation (ceiling, accounts, expiry, pinned Axis-9
-         policy versions, and temporal revocation).
-       - Enforces SQLite nonce uniqueness (replay/reuse refusal) and cumulative account spend caps.
+       - Verifies full proposal-to-draft equality across all 11 axes + delegation chains (H1).
+       - Executes nonce uniqueness, spend quota, server-clock skew, tool scope, entry append,
+         and nonce burn inside ONE single atomic SQLite `BEGIN IMMEDIATE` transaction (H1, H4).
+       - Encodes Axis 7 (`reason`) as canonical JSON carrying `premise_evidence_sha256` or an
+         explicit `"UNVERIFIED_FREE_TEXT"` quarantine tag (H5).
        - Books Cathedral's pre-execution Decision Receipt as an immutable, bilaterally signed
          Ed25519 `EntryV2` (`forgiveness = "owed"`) while storing ZERO private keys.
 
   2. Seam 2 — Protected Outcome Settlement / Authorized Abort (`"settled"` | `"forgiven"`):
-       - Discharges the open Decision Receipt reservation once-only upon execution outcome.
-       - Blocks authorization reuse, over-settlement, trajectory drift (Axis 10), and unauthorized
-         agent self-forgiveness (an autonomous agent cannot forgive its own unexecuted obligation
-         unless every mandate hop expressly grants `allow_forgiveness = True` or the Principal
-         countersigns directly).
+       - Supports both exact-trajectory (`expected_settlement_minor` set) and upper-bounded
+         variable-cost reservations (`expected_settlement_minor=None` -> `momentum_minor=None`),
+         preserving exact quota conservation `remaining_open + settled_tranches` even when
+         unused partial-settlement slack is forgiven (H2).
+       - Enforces monotonic outcome timestamps (`completed_at_utc >= decision.posted_at`),
+         optional `tool_idempotency_key` / `execution_receipt_sha256`, crash-limbo
+         `record_execution_unknown()` markers, and the CCQ art. 2138 Express Forgiveness Guard.
 
   3. Seam 3 — External Anti-Rollback Checkpoint Verifier (`ExternalCheckpointVerifier`):
-       - Mirrors `checkpoint_verifier_server.py`: external append-only checkpoint store that
-         verifies forward hash-chain continuity from prior checkpoints and rejects history
-         rollback, truncation, or forks.
+       - Persistent SQLite-backed external verifier (`BEFORE UPDATE`/`BEFORE DELETE` triggers),
+         fail-closed on missing `entry_chain_proof` for forward steps, with optional mandatory
+         Gate Ed25519 signature authentication over `CheckpointAnchor` and entry signature checks (H3).
 
   4. Seam 4 — CGA-001 Governance Debt Register (`generate_cga001_debt_register`):
-       - Operationalizes Cathedral's Governance Debt definition ("decisions that cannot be
-         properly verified, reconstructed, or justified") by scanning full GENESIS replay,
-         unclosed `'owed'` decision reservations, and symmetric Axis-9 policy definition drift.
+       - Deterministically audits full `GENESIS` replay, unclosed `'owed'` reservations (including
+         `EXECUTION_UNKNOWN` crash-limbo state), symmetric Axis-9 policy drift, AND 1:1
+         `cathedral_nonces` table parity into a SHA-256-sealed `CGA001DebtReport` (H4).
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from ledger_v2 import (
     GENESIS_CHAIN_HASH,
@@ -56,12 +63,95 @@ from ledger_v2 import (
     _require_pos_int_minor,
     _sha256_hex,
     _validate_iso8601_aware,
+    verify_ed25519_receipt_signature,
 )
 from nf11_francotrope import (
     DelegationMandate,
     FrancotropeBook,
     FrancotropeEntry,
 )
+
+CHECKPOINT_SIGNING_DOMAIN = b"CATHEDRAL_CHECKPOINT_V1|"
+TOOL_SCOPE_SIGNING_DOMAIN = b"CATHEDRAL_TOOL_SCOPE_V1|"
+QUOTA_SIGNING_DOMAIN = b"CATHEDRAL_QUOTA_V1|"
+VALID_PREMISE_ATTESTATIONS = ("ARTIFACT_HASHED", "UNVERIFIED_FREE_TEXT")
+
+
+def _parse_iso_utc(ts: str) -> datetime:
+    norm = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
+    return datetime.fromisoformat(norm)
+
+
+def _validate_sha256_hex(val: Any, field_name: str) -> str:
+    s = _require_non_empty_str(val, field_name).lower()
+    if len(s) != 64:
+        raise Rejected(f"{field_name} must be a 64-character lowercase hex SHA-256 digest")
+    try:
+        bytes.fromhex(s)
+    except ValueError as exc:
+        raise Rejected(f"{field_name} contains non-hex characters") from exc
+    return s
+
+
+def _sign_domain_digest_hex(keypair: PartyKeypair, domain: bytes, digest_sha256: str) -> str:
+    digest = _validate_sha256_hex(digest_sha256, "digest_sha256")
+    priv = Ed25519PrivateKey.from_private_bytes(keypair._seed_bytes)
+    return priv.sign(domain + digest.encode("ascii")).hex()
+
+
+def _verify_domain_signature(
+    public_key_hex: str, domain: bytes, digest_sha256: str, signature_hex: str
+) -> bool:
+    try:
+        pub_bytes = bytes.fromhex(public_key_hex)
+        sig_bytes = bytes.fromhex(signature_hex)
+        if len(pub_bytes) != 32 or len(sig_bytes) != 64:
+            return False
+        digest = _validate_sha256_hex(digest_sha256, "digest_sha256")
+        pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
+        pub.verify(sig_bytes, domain + digest.encode("ascii"))
+        return True
+    except (ValueError, InvalidSignature, Rejected):
+        return False
+
+
+def format_action_op_reason(proposal: "ActionOpProposal") -> str:
+    """Serialize Axis-7 action metadata as canonical JSON (zero delimiter-injection ambiguity)."""
+    payload: Dict[str, Any] = {
+        "schema": "cathedral.action_op.v2",
+        "action_id": proposal.action_id,
+        "nonce": proposal.nonce,
+        "tool_name": proposal.tool_name,
+        "premise_attestation": proposal.resolved_premise_attestation,
+        "reason": proposal.reason,
+    }
+    if proposal.premise_evidence_sha256 is not None:
+        payload["premise_evidence_sha256"] = proposal.premise_evidence_sha256
+    return _canonical_json_dumps(payload)
+
+
+def format_outcome_reason(
+    outcome_status: str,
+    outcome_reason: str,
+    *,
+    tool_idempotency_key: Optional[str] = None,
+    execution_receipt_sha256: Optional[str] = None,
+) -> str:
+    """Serialize Axis-7 outcome metadata as canonical JSON."""
+    payload: Dict[str, Any] = {
+        "schema": "cathedral.outcome.v2",
+        "outcome_status": outcome_status,
+        "reason": _require_non_empty_str(outcome_reason, "outcome_reason"),
+    }
+    if tool_idempotency_key is not None:
+        payload["tool_idempotency_key"] = _require_non_empty_str(
+            tool_idempotency_key, "tool_idempotency_key"
+        )
+    if execution_receipt_sha256 is not None:
+        payload["execution_receipt_sha256"] = _validate_sha256_hex(
+            execution_receipt_sha256, "execution_receipt_sha256"
+        )
+    return _canonical_json_dumps(payload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +171,8 @@ class ActionOpProposal:
     proposer_party_id: Optional[str] = None
     delegation_mandate_ids: Tuple[str, ...] = ()
     expected_settlement_minor: Optional[int] = None
+    premise_evidence_sha256: Optional[str] = None
+    premise_attestation: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.action_id, "action_id")
@@ -95,6 +187,42 @@ class ActionOpProposal:
         _validate_iso8601_aware(self.proposed_at_utc, "proposed_at_utc")
         if self.expected_settlement_minor is not None:
             _require_pos_int_minor(self.expected_settlement_minor, "expected_settlement_minor")
+            if self.expected_settlement_minor > self.budget_minor:
+                raise Rejected(
+                    f"expected_settlement_minor ({self.expected_settlement_minor}) cannot exceed "
+                    f"budget_minor ({self.budget_minor})"
+                )
+        if self.premise_evidence_sha256 is not None:
+            norm_hash = _validate_sha256_hex(
+                self.premise_evidence_sha256, "premise_evidence_sha256"
+            )
+            object.__setattr__(self, "premise_evidence_sha256", norm_hash)
+        if self.premise_attestation is not None:
+            if self.premise_attestation not in VALID_PREMISE_ATTESTATIONS:
+                raise Rejected(
+                    f"premise_attestation must be one of {VALID_PREMISE_ATTESTATIONS}, "
+                    f"got {self.premise_attestation!r}"
+                )
+            if (
+                self.premise_attestation == "ARTIFACT_HASHED"
+                and self.premise_evidence_sha256 is None
+            ):
+                raise Rejected(
+                    "premise_attestation='ARTIFACT_HASHED' requires a 64-hex premise_evidence_sha256"
+                )
+            if (
+                self.premise_attestation == "UNVERIFIED_FREE_TEXT"
+                and self.premise_evidence_sha256 is not None
+            ):
+                raise Rejected(
+                    "premise_attestation='UNVERIFIED_FREE_TEXT' conflicts with supplied premise_evidence_sha256"
+                )
+
+    @property
+    def resolved_premise_attestation(self) -> str:
+        if self.premise_attestation is not None:
+            return self.premise_attestation
+        return "ARTIFACT_HASHED" if self.premise_evidence_sha256 is not None else "UNVERIFIED_FREE_TEXT"
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +238,7 @@ class CheckpointAnchor:
     open_obligations_minor: int
     gate_pubkey_sha256: str
     anchored_at_utc: str
+    gate_signature_hex: str = ""
 
     def payload_dict(self) -> Dict[str, Any]:
         return {
@@ -126,6 +255,29 @@ class CheckpointAnchor:
 
     def anchor_sha256(self) -> str:
         return _sha256_hex(_canonical_json_dumps(self.payload_dict()))
+
+    def with_gate_signature(self, gate_keypair: PartyKeypair) -> "CheckpointAnchor":
+        """Out-of-process helper signing this checkpoint anchor with the Gate's Ed25519 key."""
+        pub_fp = hashlib.sha256(bytes.fromhex(gate_keypair.public_key_hex)).hexdigest()
+        if pub_fp != self.gate_pubkey_sha256.lower():
+            raise Rejected("Gate keypair public fingerprint does not match CheckpointAnchor")
+        sig = _sign_domain_digest_hex(gate_keypair, CHECKPOINT_SIGNING_DOMAIN, self.anchor_sha256())
+        return replace(self, gate_signature_hex=sig)
+
+    def verify_gate_signature(self, gate_public_key_hex: str) -> bool:
+        """Verify detached Gate Ed25519 signature over `CHECKPOINT_SIGNING_DOMAIN + anchor_sha256()`."""
+        try:
+            pub_fp = hashlib.sha256(bytes.fromhex(gate_public_key_hex)).hexdigest()
+        except ValueError:
+            return False
+        if pub_fp != self.gate_pubkey_sha256.lower():
+            return False
+        return _verify_domain_signature(
+            gate_public_key_hex,
+            CHECKPOINT_SIGNING_DOMAIN,
+            self.anchor_sha256(),
+            self.gate_signature_hex,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,16 +302,154 @@ class ExternalCheckpointVerifier:
     Reference external append-only checkpoint verifier (`checkpoint_verifier_server.py` counterpart).
 
     Operates strictly outside both the AI agent process and the Cathedral Gate: holds zero private
-    keys, stores historical `(seq_no, tip_chain_hash)` checkpoints, and rejects any rollback,
-    history rewrite, sequence regression, or forked chain tip.
+    keys, persists historical `(seq_no, tip_chain_hash)` checkpoints in append-only SQLite
+    (`BEFORE UPDATE`/`BEFORE DELETE` abort triggers), fails closed on missing forward chain
+    proofs, and optionally enforces Gate Ed25519 authentication over every `CheckpointAnchor`
+    plus independent Ed25519 signature replay over proof slices.
     """
 
-    def __init__(self, pinned_gate_pubkey_sha256: str) -> None:
-        self.pinned_gate_pubkey_sha256 = _require_non_empty_str(
+    def __init__(
+        self,
+        pinned_gate_pubkey_sha256: str,
+        *,
+        pinned_gate_public_key_hex: Optional[str] = None,
+        require_gate_signature: Optional[bool] = None,
+        require_chain_proof: bool = True,
+        db_path: Union[str, Path] = ":memory:",
+        party_public_keys: Optional[Mapping[str, str]] = None,
+        require_entry_signatures: bool = False,
+    ) -> None:
+        self.pinned_gate_pubkey_sha256 = _validate_sha256_hex(
             pinned_gate_pubkey_sha256, "pinned_gate_pubkey_sha256"
-        ).lower()
+        )
+        self.pinned_gate_public_key_hex: Optional[str] = None
+        if pinned_gate_public_key_hex is not None:
+            pub_hex = _require_non_empty_str(
+                pinned_gate_public_key_hex, "pinned_gate_public_key_hex"
+            ).lower()
+            try:
+                pub_bytes = bytes.fromhex(pub_hex)
+                Ed25519PublicKey.from_public_bytes(pub_bytes)
+            except Exception as exc:
+                raise Rejected("ExternalVerifier: invalid pinned_gate_public_key_hex") from exc
+            if hashlib.sha256(pub_bytes).hexdigest() != self.pinned_gate_pubkey_sha256:
+                raise Rejected(
+                    "ExternalVerifier: pinned_gate_public_key_hex does not match pinned_gate_pubkey_sha256"
+                )
+            self.pinned_gate_public_key_hex = pub_hex
+
+        if require_gate_signature is None:
+            self.require_gate_signature = self.pinned_gate_public_key_hex is not None
+        else:
+            if require_gate_signature and self.pinned_gate_public_key_hex is None:
+                raise Rejected(
+                    "ExternalVerifier: require_gate_signature=True requires pinned_gate_public_key_hex"
+                )
+            self.require_gate_signature = bool(require_gate_signature)
+
+        self.require_chain_proof = bool(require_chain_proof)
+        self.party_public_keys: Dict[str, str] = {
+            k: v.lower() for k, v in (party_public_keys or {}).items()
+        }
+        self.require_entry_signatures = bool(require_entry_signatures)
+        self.db_path = str(db_path)
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(
+            self.db_path, check_same_thread=False, isolation_level=None, timeout=10.0
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._init_db()
         self._history: List[CheckpointAnchor] = []
         self._chain_hashes_by_seq: Dict[int, str] = {0: GENESIS_CHAIN_HASH}
+        self._load_persisted_state()
+
+    def _init_db(self) -> None:
+        cur = self._conn.cursor()
+        if self.db_path != ":memory:":
+            cur.execute("PRAGMA journal_mode=WAL;")
+        cur.execute("PRAGMA synchronous=FULL;")
+        cur.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS checkpoint_anchors (
+                anchor_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                seq_no INTEGER NOT NULL UNIQUE,
+                tip_entry_id TEXT NOT NULL,
+                tip_receipt_sha256 TEXT NOT NULL,
+                tip_chain_hash TEXT NOT NULL,
+                open_obligations_count INTEGER NOT NULL,
+                open_obligations_minor INTEGER NOT NULL,
+                gate_pubkey_sha256 TEXT NOT NULL,
+                anchored_at_utc TEXT NOT NULL,
+                gate_signature_hex TEXT NOT NULL,
+                anchor_sha256 TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS verified_chain_hashes (
+                seq_no INTEGER PRIMARY KEY,
+                chain_hash TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS checkpoint_anchors_no_update
+            BEFORE UPDATE ON checkpoint_anchors
+            BEGIN
+                SELECT RAISE(ABORT, 'append-only checkpoints: UPDATE forbidden');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS checkpoint_anchors_no_delete
+            BEFORE DELETE ON checkpoint_anchors
+            BEGIN
+                SELECT RAISE(ABORT, 'append-only checkpoints: DELETE forbidden');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS verified_chain_hashes_no_update
+            BEFORE UPDATE ON verified_chain_hashes
+            BEGIN
+                SELECT RAISE(ABORT, 'append-only chain hashes: UPDATE forbidden');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS verified_chain_hashes_no_delete
+            BEFORE DELETE ON verified_chain_hashes
+            BEGIN
+                SELECT RAISE(ABORT, 'append-only chain hashes: DELETE forbidden');
+            END;
+            """
+        )
+        cur.execute(
+            "INSERT OR IGNORE INTO verified_chain_hashes(seq_no, chain_hash) VALUES (0, ?)",
+            (GENESIS_CHAIN_HASH,),
+        )
+
+    def _load_persisted_state(self) -> None:
+        cur = self._conn.cursor()
+        for row in cur.execute("SELECT seq_no, chain_hash FROM verified_chain_hashes ORDER BY seq_no ASC"):
+            self._chain_hashes_by_seq[int(row["seq_no"])] = row["chain_hash"]
+        for row in cur.execute(
+            """
+            SELECT tenant_id, seq_no, tip_entry_id, tip_receipt_sha256, tip_chain_hash,
+                   open_obligations_count, open_obligations_minor, gate_pubkey_sha256,
+                   anchored_at_utc, gate_signature_hex
+            FROM checkpoint_anchors ORDER BY anchor_seq ASC
+            """
+        ):
+            self._history.append(
+                CheckpointAnchor(
+                    tenant_id=row["tenant_id"],
+                    seq_no=int(row["seq_no"]),
+                    tip_entry_id=row["tip_entry_id"],
+                    tip_receipt_sha256=row["tip_receipt_sha256"],
+                    tip_chain_hash=row["tip_chain_hash"],
+                    open_obligations_count=int(row["open_obligations_count"]),
+                    open_obligations_minor=int(row["open_obligations_minor"]),
+                    gate_pubkey_sha256=row["gate_pubkey_sha256"],
+                    anchored_at_utc=row["anchored_at_utc"],
+                    gate_signature_hex=row["gate_signature_hex"],
+                )
+            )
+
+    def close(self) -> None:
+        self._conn.close()
 
     @property
     def latest(self) -> Optional[CheckpointAnchor]:
@@ -171,14 +461,18 @@ class ExternalCheckpointVerifier:
         entry_chain_proof: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Verify and append a new checkpoint anchor.
+        Verify and durably append a new checkpoint anchor.
 
-        If `entry_chain_proof` is supplied (the slice of entries since the last anchored
-        `seq_no`), recomputes every intermediate `chain_hash` link deterministically to
-        prove the new tip extends the previously anchored tip with zero rollback or tampering.
+        Fails closed when `require_chain_proof=True` (default) and `anchor.seq_no > prev_seq`
+        without a complete forward `entry_chain_proof` slice reaching `anchor.tip_chain_hash`.
         """
         if anchor.gate_pubkey_sha256.lower() != self.pinned_gate_pubkey_sha256:
             raise Rejected("ExternalVerifier: Gate public-key fingerprint mismatch")
+
+        if self.require_gate_signature:
+            assert self.pinned_gate_public_key_hex is not None
+            if not anchor.verify_gate_signature(self.pinned_gate_public_key_hex):
+                raise Rejected("ExternalVerifier: Missing or invalid Gate Ed25519 signature on CheckpointAnchor")
 
         prev_seq = self._history[-1].seq_no if self._history else 0
         prev_hash = self._chain_hashes_by_seq[prev_seq]
@@ -195,9 +489,16 @@ class ExternalCheckpointVerifier:
                 )
             return {"accepted": True, "idempotent": True, "anchor_sha256": anchor.anchor_sha256()}
 
-        if entry_chain_proof is not None:
+        if entry_chain_proof is None:
+            if self.require_chain_proof:
+                raise Rejected(
+                    "ExternalVerifier: entry_chain_proof required for forward checkpoint advancement (fail-closed)"
+                )
+            new_hashes: List[Tuple[int, str]] = [(anchor.seq_no, anchor.tip_chain_hash)]
+        else:
             running_seq = prev_seq
             running_prev = prev_hash
+            new_hashes = []
             for row in entry_chain_proof:
                 running_seq += 1
                 if int(row["seq_no"]) != running_seq:
@@ -216,14 +517,70 @@ class ExternalCheckpointVerifier:
                 )
                 if recomputed != row["chain_hash"]:
                     raise Rejected(f"ExternalVerifier: Tampered chain_hash at seq_no={running_seq}")
+
+                if self.require_entry_signatures:
+                    sigs = json.loads(row["signatures_json"])
+                    if not isinstance(sigs, dict) or not sigs:
+                        raise Rejected(f"ExternalVerifier: Empty signatures_json at seq_no={running_seq}")
+                    for signer_id, sig_hex in sigs.items():
+                        pub_hex = self.party_public_keys.get(signer_id)
+                        if pub_hex is None:
+                            raise Rejected(
+                                f"ExternalVerifier: Unknown signer '{signer_id}' at seq_no={running_seq}"
+                            )
+                        if not verify_ed25519_receipt_signature(
+                            pub_hex, row["receipt_sha256"], sig_hex
+                        ):
+                            raise Rejected(
+                                f"ExternalVerifier: Invalid Ed25519 entry signature for '{signer_id}' at seq_no={running_seq}"
+                            )
+
                 running_prev = recomputed
-                self._chain_hashes_by_seq[running_seq] = recomputed
+                new_hashes.append((running_seq, recomputed))
 
             if running_seq != anchor.seq_no or running_prev != anchor.tip_chain_hash:
                 raise Rejected("ExternalVerifier: Proof slice does not reach claimed anchor tip")
-        else:
-            self._chain_hashes_by_seq[anchor.seq_no] = anchor.tip_chain_hash
 
+        self._conn.execute("BEGIN IMMEDIATE;")
+        try:
+            cur = self._conn.cursor()
+            for seq_val, h_val in new_hashes:
+                cur.execute(
+                    "INSERT INTO verified_chain_hashes(seq_no, chain_hash) VALUES (?, ?)",
+                    (seq_val, h_val),
+                )
+            cur.execute(
+                """
+                INSERT INTO checkpoint_anchors(
+                    tenant_id, seq_no, tip_entry_id, tip_receipt_sha256, tip_chain_hash,
+                    open_obligations_count, open_obligations_minor, gate_pubkey_sha256,
+                    anchored_at_utc, gate_signature_hex, anchor_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    anchor.tenant_id,
+                    anchor.seq_no,
+                    anchor.tip_entry_id,
+                    anchor.tip_receipt_sha256,
+                    anchor.tip_chain_hash,
+                    anchor.open_obligations_count,
+                    anchor.open_obligations_minor,
+                    anchor.gate_pubkey_sha256,
+                    anchor.anchored_at_utc,
+                    anchor.gate_signature_hex,
+                    anchor.anchor_sha256(),
+                ),
+            )
+            self._conn.execute("COMMIT;")
+        except Exception:
+            try:
+                self._conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+
+        for seq_val, h_val in new_hashes:
+            self._chain_hashes_by_seq[seq_val] = h_val
         self._history.append(anchor)
         return {
             "accepted": True,
@@ -249,6 +606,10 @@ class CathedralElevenEntryLedger:
         gate_escrow_account_id: str = "acct.cathedral.execution_escrow",
         db_path: Union[str, Path] = ":memory:",
         tenant_id: str = "cathedral-v02",
+        enforce_policy_tool_keys: bool = False,
+        require_premise_evidence: bool = False,
+        freeze_quotas_after_genesis: bool = False,
+        max_clock_skew_seconds: Optional[int] = None,
     ) -> None:
         self.book = FrancotropeBook(db_path=db_path, tenant_id=tenant_id)
         self.gate_party_id = _require_non_empty_str(gate_party_id, "gate_party_id")
@@ -261,6 +622,10 @@ class CathedralElevenEntryLedger:
         self.gate_escrow_account_id = _require_non_empty_str(
             gate_escrow_account_id, "gate_escrow_account_id"
         )
+        self.enforce_policy_tool_keys = bool(enforce_policy_tool_keys)
+        self.require_premise_evidence = bool(require_premise_evidence)
+        self.freeze_quotas_after_genesis = bool(freeze_quotas_after_genesis)
+        self.max_clock_skew_seconds = max_clock_skew_seconds
 
         self.book.register_party(self.gate_party_id, self.gate_public_key_hex)
         self.book.register_account(self.gate_escrow_account_id, self.gate_party_id)
@@ -279,7 +644,8 @@ class CathedralElevenEntryLedger:
                     tool_name TEXT NOT NULL,
                     reserved_at_utc TEXT NOT NULL,
                     PRIMARY KEY (tenant_id, nonce),
-                    UNIQUE (tenant_id, action_id)
+                    UNIQUE (tenant_id, action_id),
+                    UNIQUE (tenant_id, decision_entry_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS cathedral_account_quotas (
@@ -288,6 +654,36 @@ class CathedralElevenEntryLedger:
                     unit TEXT NOT NULL,
                     max_cumulative_minor INTEGER NOT NULL,
                     PRIMARY KEY (tenant_id, account_id, unit)
+                );
+
+                CREATE TABLE IF NOT EXISTS cathedral_quota_history (
+                    quota_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    unit TEXT NOT NULL,
+                    max_cumulative_minor INTEGER NOT NULL,
+                    set_at_utc TEXT NOT NULL,
+                    signed_by_party_id TEXT NOT NULL,
+                    signature_hex TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS cathedral_mandate_tool_scopes (
+                    tenant_id TEXT NOT NULL,
+                    mandate_id TEXT NOT NULL,
+                    allowed_tools_json TEXT NOT NULL,
+                    signed_by_party_id TEXT NOT NULL,
+                    signature_hex TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, mandate_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS cathedral_reconciliation_events (
+                    event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id TEXT NOT NULL,
+                    decision_entry_id TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('EXECUTION_UNKNOWN')),
+                    tool_idempotency_key TEXT NOT NULL,
+                    observed_at_utc TEXT NOT NULL,
+                    note TEXT NOT NULL
                 );
 
                 CREATE TRIGGER IF NOT EXISTS cathedral_nonces_no_update
@@ -301,92 +697,368 @@ class CathedralElevenEntryLedger:
                 BEGIN
                     SELECT RAISE(ABORT, 'append-only nonces: DELETE forbidden');
                 END;
+
+                CREATE TRIGGER IF NOT EXISTS cathedral_quota_history_no_update
+                BEFORE UPDATE ON cathedral_quota_history
+                BEGIN
+                    SELECT RAISE(ABORT, 'append-only quota history: UPDATE forbidden');
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS cathedral_quota_history_no_delete
+                BEFORE DELETE ON cathedral_quota_history
+                BEGIN
+                    SELECT RAISE(ABORT, 'append-only quota history: DELETE forbidden');
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS cathedral_mandate_tool_scopes_no_update
+                BEFORE UPDATE ON cathedral_mandate_tool_scopes
+                BEGIN
+                    SELECT RAISE(ABORT, 'append-only tool scopes: UPDATE forbidden');
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS cathedral_mandate_tool_scopes_no_delete
+                BEFORE DELETE ON cathedral_mandate_tool_scopes
+                BEGIN
+                    SELECT RAISE(ABORT, 'append-only tool scopes: DELETE forbidden');
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS cathedral_reconciliation_events_no_update
+                BEFORE UPDATE ON cathedral_reconciliation_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'append-only reconciliation events: UPDATE forbidden');
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS cathedral_reconciliation_events_no_delete
+                BEFORE DELETE ON cathedral_reconciliation_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'append-only reconciliation events: DELETE forbidden');
+                END;
                 """
             )
 
     def close(self) -> None:
         self.book.close()
 
-    def set_account_spend_quota(self, account_id: str, unit: str, max_cumulative_minor: int) -> None:
-        """Configure a cumulative policy spend ceiling enforced prior to Decision Receipt issuance."""
+    def set_account_spend_quota(
+        self,
+        account_id: str,
+        unit: str,
+        max_cumulative_minor: int,
+        *,
+        signed_by_party_id: Optional[str] = None,
+        quota_signature_hex: str = "",
+        set_at_utc: Optional[str] = None,
+    ) -> None:
+        """
+        Configure a cumulative policy spend ceiling enforced prior to Decision Receipt issuance.
+
+        Every update is appended to `cathedral_quota_history`. When `freeze_quotas_after_genesis=True`,
+        silent post-genesis quota mutations are refused so `w_quota^T M <= Q_max` stays replay-invariant.
+        """
         aid = _require_non_empty_str(account_id, "account_id")
         u = _require_non_empty_str(unit, "unit")
         cap = _require_pos_int_minor(max_cumulative_minor, "max_cumulative_minor")
-        with self.book._lock:
-            self.book._conn.execute(
-                """
-                INSERT INTO cathedral_account_quotas(tenant_id, account_id, unit, max_cumulative_minor)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(tenant_id, account_id, unit)
-                DO UPDATE SET max_cumulative_minor=excluded.max_cumulative_minor
-                """,
-                (self.book.tenant_id, aid, u, cap),
-            )
+        ts = _validate_iso8601_aware(set_at_utc, "set_at_utc") if set_at_utc else _now_utc_iso()
 
-    def get_account_committed_minor(self, account_id: str, unit: str) -> int:
-        """Return active committed + settled spend (excluding forgiven obligations) for quota checks."""
-        with self.book._lock:
-            rows = self.book._conn.execute(
-                """
-                SELECT principal_minor, status FROM obligations
-                WHERE tenant_id=? AND creditor_account=? AND unit=?
-                """,
-                (self.book.tenant_id, account_id, unit),
-            ).fetchall()
-            return sum(int(r["principal_minor"]) for r in rows if r["status"] != "FORGIVEN")
-
-    # ------------------------------------------------------------------ Seam 1: Admissibility
-
-    def prepare_decision_draft(
-        self,
-        proposal: ActionOpProposal,
-        *,
-        provenance: str = "GENESIS",
-    ) -> FrancotropeEntry:
-        """
-        Evaluate nonce uniqueness and cumulative account policy quota, returning an UNSIGNED
-        `FrancotropeEntry` (`Axis 11 = "owed"`) ready for Proposer + Gate Ed25519 signing.
-        """
         with self.book._lock:
             cur = self.book._conn.cursor()
-            dup_nonce = cur.execute(
-                "SELECT decision_entry_id FROM cathedral_nonces WHERE tenant_id=? AND nonce=?",
-                (self.book.tenant_id, proposal.nonce),
-            ).fetchone()
-            if dup_nonce is not None:
-                raise Rejected(
-                    f"Cathedral nonce '{proposal.nonce}' already used by '{dup_nonce['decision_entry_id']}' "
-                    "(authorization replay refused)"
-                )
-
-            quota_row = cur.execute(
-                """
-                SELECT max_cumulative_minor FROM cathedral_account_quotas
-                WHERE tenant_id=? AND account_id=? AND unit=?
-                """,
-                (self.book.tenant_id, proposal.principal_account_id, proposal.unit),
-            ).fetchone()
-            if quota_row is not None:
-                committed = self.get_account_committed_minor(
-                    proposal.principal_account_id, proposal.unit
-                )
-                if committed + proposal.budget_minor > int(quota_row["max_cumulative_minor"]):
+            if self.freeze_quotas_after_genesis:
+                has_entries = cur.execute(
+                    "SELECT 1 FROM entries WHERE tenant_id=? LIMIT 1", (self.book.tenant_id,)
+                ).fetchone()
+                if has_entries is not None:
                     raise Rejected(
-                        f"Policy quota exceeded on '{proposal.principal_account_id}': "
-                        f"committed {committed} + requested {proposal.budget_minor} > "
-                        f"quota {quota_row['max_cumulative_minor']} {proposal.unit}"
+                        "Policy spend quota is frozen after GENESIS (freeze_quotas_after_genesis=True)"
                     )
 
+            signer = signed_by_party_id or ""
+            if signed_by_party_id is not None:
+                p_row = cur.execute(
+                    "SELECT public_key_hex FROM parties WHERE tenant_id=? AND party_id=?",
+                    (self.book.tenant_id, signed_by_party_id),
+                ).fetchone()
+                if p_row is None:
+                    raise Rejected(f"Unknown quota signer '{signed_by_party_id}'")
+                q_digest = _sha256_hex(
+                    _canonical_json_dumps(
+                        {
+                            "tenant_id": self.book.tenant_id,
+                            "account_id": aid,
+                            "unit": u,
+                            "max_cumulative_minor": cap,
+                            "set_at_utc": ts,
+                        }
+                    )
+                )
+                if not _verify_domain_signature(
+                    p_row["public_key_hex"], QUOTA_SIGNING_DOMAIN, q_digest, quota_signature_hex
+                ):
+                    raise Rejected("Invalid Ed25519 signature on quota update")
+
+            self.book._begin_immediate()
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO cathedral_account_quotas(tenant_id, account_id, unit, max_cumulative_minor)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, account_id, unit)
+                    DO UPDATE SET max_cumulative_minor=excluded.max_cumulative_minor
+                    """,
+                    (self.book.tenant_id, aid, u, cap),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO cathedral_quota_history(
+                        tenant_id, account_id, unit, max_cumulative_minor,
+                        set_at_utc, signed_by_party_id, signature_hex
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (self.book.tenant_id, aid, u, cap, ts, signer, quota_signature_hex),
+                )
+                self.book._conn.execute("COMMIT;")
+            except Exception:
+                self.book._rollback_quietly()
+                raise
+
+    def register_mandate_tool_scope(
+        self,
+        mandate_id: str,
+        allowed_tools: Sequence[str],
+        mandant_keypair: PartyKeypair,
+    ) -> Dict[str, Any]:
+        """
+        Bind an Ed25519-signed `allowed_tools` allowlist to a registered `DelegationMandate` (H4).
+
+        Enforces monotonic attenuation: if the mandate has a `parent_mandate_id` with a registered
+        tool scope, the child scope MUST be a subset of the parent scope.
+        """
+        mid = _require_non_empty_str(mandate_id, "mandate_id")
+        tools = tuple(sorted({_require_non_empty_str(t, "allowed_tools[]") for t in allowed_tools}))
+        if not tools:
+            raise Rejected("allowed_tools must be non-empty")
+        tools_json = _canonical_json_dumps(list(tools))
+        digest = _sha256_hex(
+            _canonical_json_dumps(
+                {"tenant_id": self.book.tenant_id, "mandate_id": mid, "allowed_tools": list(tools)}
+            )
+        )
+        sig_hex = _sign_domain_digest_hex(mandant_keypair, TOOL_SCOPE_SIGNING_DOMAIN, digest)
+
+        with self.book._lock:
+            self.book._begin_immediate()
+            try:
+                cur = self.book._conn.cursor()
+                mandate = self.book._load_mandate_in_tx(cur, mid)
+                if mandate is None:
+                    raise Rejected(f"Unknown mandate '{mid}' for tool scope registration")
+                if mandant_keypair.party_id != mandate.mandant_party_id:
+                    raise Rejected(
+                        f"Tool scope for '{mid}' must be signed by mandant '{mandate.mandant_party_id}'"
+                    )
+                if mandate.parent_mandate_id is not None:
+                    parent_row = cur.execute(
+                        "SELECT allowed_tools_json FROM cathedral_mandate_tool_scopes WHERE tenant_id=? AND mandate_id=?",
+                        (self.book.tenant_id, mandate.parent_mandate_id),
+                    ).fetchone()
+                    if parent_row is not None:
+                        parent_tools = set(json.loads(parent_row["allowed_tools_json"]))
+                        if not set(tools).issubset(parent_tools):
+                            raise Rejected(
+                                f"Tool scope escalation on '{mid}': {sorted(set(tools) - parent_tools)} "
+                                f"not allowed by parent '{mandate.parent_mandate_id}'"
+                            )
+
+                cur.execute(
+                    """
+                    INSERT INTO cathedral_mandate_tool_scopes(
+                        tenant_id, mandate_id, allowed_tools_json, signed_by_party_id, signature_hex
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (self.book.tenant_id, mid, tools_json, mandant_keypair.party_id, sig_hex),
+                )
+                self.book._conn.execute("COMMIT;")
+                return {"mandate_id": mid, "allowed_tools": tools, "digest_sha256": digest}
+            except Exception:
+                self.book._rollback_quietly()
+                raise
+
+    def record_execution_unknown(
+        self,
+        decision_entry_id: str,
+        *,
+        tool_idempotency_key: str,
+        observed_at_utc: str,
+        note: str,
+    ) -> Dict[str, Any]:
+        """
+        Append a non-destructive `EXECUTION_UNKNOWN` crash-limbo marker for an open Decision Receipt (H3).
+
+        Keeps the `'owed'` obligation open (preserving spend quota and CGA-001 Governance Debt visibility)
+        until external reality is confirmed and closed via `EXECUTED` or Principal-signed `ABORTED_FORGIVEN`.
+        """
+        did = _require_non_empty_str(decision_entry_id, "decision_entry_id")
+        idem = _require_non_empty_str(tool_idempotency_key, "tool_idempotency_key")
+        obs = _validate_iso8601_aware(observed_at_utc, "observed_at_utc")
+        n = _require_non_empty_str(note, "note")
+
+        ob = self.book.get_obligation(did)
+        if ob["remaining_minor"] <= 0 or ob["status"] in ("SETTLED", "FORGIVEN"):
+            raise Rejected(f"Cannot mark closed decision '{did}' ({ob['status']}) as EXECUTION_UNKNOWN")
+
+        with self.book._lock:
+            self.book._begin_immediate()
+            try:
+                self.book._conn.execute(
+                    """
+                    INSERT INTO cathedral_reconciliation_events(
+                        tenant_id, decision_entry_id, state, tool_idempotency_key, observed_at_utc, note
+                    ) VALUES (?, ?, 'EXECUTION_UNKNOWN', ?, ?, ?)
+                    """,
+                    (self.book.tenant_id, did, idem, obs, n),
+                )
+                self.book._conn.execute("COMMIT;")
+                return {
+                    "decision_entry_id": did,
+                    "state": "EXECUTION_UNKNOWN",
+                    "tool_idempotency_key": idem,
+                    "observed_at_utc": obs,
+                }
+            except Exception:
+                self.book._rollback_quietly()
+                raise
+
+    @staticmethod
+    def _compute_committed_minor_in_tx(
+        cur: sqlite3.Cursor, tenant_id: str, account_id: str, unit: str
+    ) -> int:
+        """
+        Exact VASS quota conservation sum (H2):
+            committed = sum(remaining_open + settled_tranches)
+        Never drops already-settled tranches when remaining slack on a PARTIAL obligation is forgiven!
+        """
+        rows = cur.execute(
+            """
+            SELECT principal_minor, discharged_minor, discharge_history_json
+            FROM obligations
+            WHERE tenant_id=? AND creditor_account=? AND unit=?
+            """,
+            (tenant_id, account_id, unit),
+        ).fetchall()
+        total = 0
+        for r in rows:
+            remaining_open = int(r["principal_minor"]) - int(r["discharged_minor"])
+            hist = json.loads(r["discharge_history_json"])
+            settled_tranches = sum(
+                int(item["amount_minor"]) for item in hist if item.get("type") == "settled"
+            )
+            total += remaining_open + settled_tranches
+        return total
+
+    def get_account_committed_minor(self, account_id: str, unit: str) -> int:
+        """Return exact conserved spend (`open escrow + cumulative settled`, excluding forgiven slack)."""
+        with self.book._lock:
+            cur = self.book._conn.cursor()
+            return self._compute_committed_minor_in_tx(cur, self.book.tenant_id, account_id, unit)
+
+    def _validate_policy_and_clock_in_tx(
+        self,
+        cur: sqlite3.Cursor,
+        proposal: ActionOpProposal,
+        *,
+        server_clock_utc: Optional[str] = None,
+    ) -> None:
+        # H5: Premise-evidence requirement (when strictly enabled)
+        if self.require_premise_evidence and proposal.premise_evidence_sha256 is None:
+            raise Rejected(
+                "Premise evidence required: supply 64-hex premise_evidence_sha256 "
+                "(require_premise_evidence=True)"
+            )
+
+        # H4: Optional server-clock skew & post-revocation backdating check
+        if server_clock_utc is not None:
+            srv_dt = _parse_iso_utc(_validate_iso8601_aware(server_clock_utc, "server_clock_utc"))
+            prop_dt = _parse_iso_utc(proposal.proposed_at_utc)
+            skew = abs((srv_dt - prop_dt).total_seconds())
+            limit = self.max_clock_skew_seconds if self.max_clock_skew_seconds is not None else 30
+            if skew > limit:
+                raise Rejected(
+                    f"Server clock skew exceeded: |server {server_clock_utc} - proposed {proposal.proposed_at_utc}| "
+                    f"= {skew:.1f}s > {limit}s (backdating/time-travel refused)"
+                )
+            for mid in proposal.delegation_mandate_ids:
+                rev_row = cur.execute(
+                    "SELECT revoked_at_utc FROM mandat_revocations WHERE tenant_id=? AND mandate_id=?",
+                    (self.book.tenant_id, mid),
+                ).fetchone()
+                if rev_row is not None and srv_dt >= _parse_iso_utc(rev_row["revoked_at_utc"]):
+                    raise Rejected(
+                        f"Mandate '{mid}' revoked at {rev_row['revoked_at_utc']} prior to server clock {server_clock_utc}"
+                    )
+
+        # H4: Policy dictionary tool allowlist (when enabled)
+        if self.enforce_policy_tool_keys:
+            def_row = cur.execute(
+                "SELECT terms_json FROM definitions WHERE tenant_id=? AND version_id=?",
+                (self.book.tenant_id, proposal.policy_definition_version),
+            ).fetchone()
+            if def_row is None:
+                raise Rejected(
+                    f"Axis 9 unregistered policy_definition_version '{proposal.policy_definition_version}'"
+                )
+            terms = json.loads(def_row["terms_json"])
+            if proposal.tool_name not in terms:
+                raise Rejected(
+                    f"Tool '{proposal.tool_name}' is not allowlisted in policy '{proposal.policy_definition_version}'"
+                )
+
+        # H4: Signed per-mandate tool scope allowlist check
+        for mid in proposal.delegation_mandate_ids:
+            scope_row = cur.execute(
+                """
+                SELECT allowed_tools_json, signed_by_party_id, signature_hex
+                FROM cathedral_mandate_tool_scopes
+                WHERE tenant_id=? AND mandate_id=?
+                """,
+                (self.book.tenant_id, mid),
+            ).fetchone()
+            if scope_row is not None:
+                tools = json.loads(scope_row["allowed_tools_json"])
+                p_row = cur.execute(
+                    "SELECT public_key_hex FROM parties WHERE tenant_id=? AND party_id=?",
+                    (self.book.tenant_id, scope_row["signed_by_party_id"]),
+                ).fetchone()
+                digest = _sha256_hex(
+                    _canonical_json_dumps(
+                        {
+                            "tenant_id": self.book.tenant_id,
+                            "mandate_id": mid,
+                            "allowed_tools": tools,
+                        }
+                    )
+                )
+                if p_row is None or not _verify_domain_signature(
+                    p_row["public_key_hex"],
+                    TOOL_SCOPE_SIGNING_DOMAIN,
+                    digest,
+                    scope_row["signature_hex"],
+                ):
+                    raise Rejected(f"Corrupted Ed25519 tool scope signature on mandate '{mid}'")
+                if proposal.tool_name not in tools:
+                    raise Rejected(
+                        f"Mandate '{mid}' tool scope forbids tool '{proposal.tool_name}' (allowed: {tools})"
+                    )
+
+    def _build_canonical_decision_draft(
+        self, proposal: ActionOpProposal, *, provenance: str = "GENESIS"
+    ) -> FrancotropeEntry:
         author_id = proposal.proposer_party_id or proposal.principal_party_id
         delegations: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
         if proposal.delegation_mandate_ids:
             delegations = ((proposal.principal_party_id, tuple(proposal.delegation_mandate_ids)),)
 
-        momentum = (
-            proposal.expected_settlement_minor
-            if proposal.expected_settlement_minor is not None
-            else proposal.budget_minor
-        )
+        # H2: Preserve exact Axis-10 trajectory when expected_settlement_minor is specified;
+        # leave momentum_minor=None for upper-bounded variable-cost budget caps.
+        momentum = proposal.expected_settlement_minor
 
         entry = EntryV2(
             entry_id=f"dec-{proposal.action_id}",
@@ -397,7 +1069,7 @@ class CathedralElevenEntryLedger:
             posted_at=proposal.proposed_at_utc,
             provenance=provenance,
             author=author_id,
-            reason=f"[Cathedral:ActionOp={proposal.tool_name}|nonce={proposal.nonce}] {proposal.reason}",
+            reason=format_action_op_reason(proposal),
             consent=(proposal.principal_party_id, self.gate_party_id),
             definition_version=proposal.policy_definition_version,
             momentum_minor=momentum,
@@ -409,30 +1081,55 @@ class CathedralElevenEntryLedger:
             delegation_chains=delegations,
         )
 
-    def commit_signed_decision(
+    def validate_proposal_binding(
+        self, proposal: ActionOpProposal, signed_draft: FrancotropeEntry
+    ) -> None:
+        """H1: Assert byte-exact equality of all unsigned fields between `proposal` and `signed_draft`."""
+        expected = self._build_canonical_decision_draft(
+            proposal, provenance=signed_draft.entry.provenance
+        )
+        if signed_draft.entry.canonical_json() != expected.entry.canonical_json():
+            raise Rejected(
+                "Proposal-vs-draft mismatch: signed_draft.entry fields do not match ActionOpProposal"
+            )
+        if signed_draft.delegation_chains != expected.delegation_chains:
+            raise Rejected(
+                "Proposal-vs-draft mismatch: signed_draft.delegation_chains do not match ActionOpProposal"
+            )
+        if signed_draft.crosswalk_code != expected.crosswalk_code:
+            raise Rejected(
+                "Proposal-vs-draft mismatch: signed_draft.crosswalk_code does not match ActionOpProposal"
+            )
+
+    # ------------------------------------------------------------------ Seam 1: Admissibility
+
+    def prepare_decision_draft(
         self,
         proposal: ActionOpProposal,
-        signed_draft: FrancotropeEntry,
-    ) -> Dict[str, Any]:
+        *,
+        provenance: str = "GENESIS",
+        server_clock_utc: Optional[str] = None,
+    ) -> FrancotropeEntry:
         """
-        Verify bilateral Ed25519 signatures + DelegationMandate chain + all 11 axes,
-        book the `owed` reservation, and burn the SQLite nonce atomically.
+        Evaluate nonce uniqueness, cumulative account policy quota, clock/tool/premise guards,
+        and return an UNSIGNED `FrancotropeEntry` (`Axis 11 = "owed"`) ready for split-process
+        Proposer + Gate Ed25519 signing.
         """
-        expected_id = f"dec-{proposal.action_id}"
-        if signed_draft.entry.entry_id != expected_id:
-            raise Rejected(f"Decision draft entry_id '{signed_draft.entry.entry_id}' != '{expected_id}'")
-        if signed_draft.entry.forgiveness != "owed":
-            raise Rejected("Pre-execution Decision Receipt must post with Axis 11 forgiveness='owed'")
-
         with self.book._lock:
-            dup = self.book._conn.execute(
-                "SELECT 1 FROM cathedral_nonces WHERE tenant_id=? AND (nonce=? OR action_id=?)",
+            cur = self.book._conn.cursor()
+            dup_nonce = cur.execute(
+                "SELECT decision_entry_id FROM cathedral_nonces WHERE tenant_id=? AND (nonce=? OR action_id=?)",
                 (self.book.tenant_id, proposal.nonce, proposal.action_id),
             ).fetchone()
-            if dup is not None:
-                raise Rejected(f"Replay refused: nonce '{proposal.nonce}' or action '{proposal.action_id}' exists")
+            if dup_nonce is not None:
+                raise Rejected(
+                    f"Cathedral nonce '{proposal.nonce}' or action '{proposal.action_id}' already used by "
+                    f"'{dup_nonce['decision_entry_id']}' (authorization replay refused)"
+                )
 
-            quota_row = self.book._conn.execute(
+            self._validate_policy_and_clock_in_tx(cur, proposal, server_clock_utc=server_clock_utc)
+
+            quota_row = cur.execute(
                 """
                 SELECT max_cumulative_minor FROM cathedral_account_quotas
                 WHERE tenant_id=? AND account_id=? AND unit=?
@@ -440,14 +1137,63 @@ class CathedralElevenEntryLedger:
                 (self.book.tenant_id, proposal.principal_account_id, proposal.unit),
             ).fetchone()
             if quota_row is not None:
-                committed = self.get_account_committed_minor(
-                    proposal.principal_account_id, proposal.unit
+                committed = self._compute_committed_minor_in_tx(
+                    cur, self.book.tenant_id, proposal.principal_account_id, proposal.unit
+                )
+                if committed + proposal.budget_minor > int(quota_row["max_cumulative_minor"]):
+                    raise Rejected(
+                        f"Policy quota exceeded on '{proposal.principal_account_id}': "
+                        f"committed {committed} + requested {proposal.budget_minor} > "
+                        f"quota {quota_row['max_cumulative_minor']} {proposal.unit}"
+                    )
+
+        return self._build_canonical_decision_draft(proposal, provenance=provenance)
+
+    def commit_signed_decision(
+        self,
+        proposal: ActionOpProposal,
+        signed_draft: FrancotropeEntry,
+        *,
+        server_clock_utc: Optional[str] = None,
+        _fault_before_nonce_insert: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Verify full proposal-to-draft binding (H1), bilateral Ed25519 signatures, DelegationMandate
+        chain, clock/tool/premise rules, quota conservation, and burn the SQLite nonce inside ONE
+        single atomic `BEGIN IMMEDIATE ... COMMIT` transaction.
+        """
+        self.validate_proposal_binding(proposal, signed_draft)
+
+        def _pre_validate(cur: sqlite3.Cursor) -> None:
+            dup = cur.execute(
+                "SELECT 1 FROM cathedral_nonces WHERE tenant_id=? AND (nonce=? OR action_id=?)",
+                (self.book.tenant_id, proposal.nonce, proposal.action_id),
+            ).fetchone()
+            if dup is not None:
+                raise Rejected(
+                    f"Replay refused: nonce '{proposal.nonce}' or action '{proposal.action_id}' exists"
+                )
+
+            self._validate_policy_and_clock_in_tx(cur, proposal, server_clock_utc=server_clock_utc)
+
+            quota_row = cur.execute(
+                """
+                SELECT max_cumulative_minor FROM cathedral_account_quotas
+                WHERE tenant_id=? AND account_id=? AND unit=?
+                """,
+                (self.book.tenant_id, proposal.principal_account_id, proposal.unit),
+            ).fetchone()
+            if quota_row is not None:
+                committed = self._compute_committed_minor_in_tx(
+                    cur, self.book.tenant_id, proposal.principal_account_id, proposal.unit
                 )
                 if committed + signed_draft.entry.amount_minor > int(quota_row["max_cumulative_minor"]):
                     raise Rejected("Policy spend quota exceeded at commit time")
 
-            receipt_info = self.book.post_francotrope(signed_draft)
-            self.book._conn.execute(
+        def _burn_nonce(cur: sqlite3.Cursor, _receipt_info: Dict[str, Any]) -> None:
+            if _fault_before_nonce_insert is not None:
+                _fault_before_nonce_insert()
+            cur.execute(
                 """
                 INSERT INTO cathedral_nonces(
                     tenant_id, nonce, action_id, decision_entry_id, tool_name, reserved_at_utc
@@ -462,7 +1208,12 @@ class CathedralElevenEntryLedger:
                     signed_draft.entry.posted_at,
                 ),
             )
-            return receipt_info
+
+        return self.book.post_francotrope(
+            signed_draft,
+            pre_validate_in_tx=_pre_validate,
+            on_before_commit=_burn_nonce,
+        )
 
     # ------------------------------------------------------------------ Seam 2: Accountability / Outcome
 
@@ -477,22 +1228,30 @@ class CathedralElevenEntryLedger:
         settled_amount_minor: Optional[int] = None,
         delegation_mandate_ids: Tuple[str, ...] = (),
         outcome_entry_id: Optional[str] = None,
+        tool_idempotency_key: Optional[str] = None,
+        execution_receipt_sha256: Optional[str] = None,
     ) -> FrancotropeEntry:
         """
         Build an UNSIGNED post-execution outcome draft (`"settled"` on `EXECUTED` or
-        `"forgiven"` on `ABORTED_FORGIVEN`) discharging `decision_entry_id` once-only.
+        `"forgiven"` on `ABORTED_FORGIVEN`) discharging `decision_entry_id` once-only
+        (or partially settling actual spend prior to Principal-signed slack release).
         """
         if outcome_status not in ("EXECUTED", "ABORTED_FORGIVEN"):
             raise Rejected(
                 f"Unknown outcome_status {outcome_status!r}; expected 'EXECUTED' or 'ABORTED_FORGIVEN'"
             )
 
+        comp_ts = _validate_iso8601_aware(completed_at_utc, "completed_at_utc")
         ob = self.book.get_obligation(decision_entry_id)
         if ob["remaining_minor"] <= 0 or ob["status"] in ("SETTLED", "FORGIVEN"):
             raise Rejected(
                 f"Authorization reuse / double-outcome refused: '{decision_entry_id}' is already {ob['status']}"
             )
         dec_entry = self.book.get_entry(decision_entry_id)
+        if _parse_iso_utc(comp_ts) < _parse_iso_utc(dec_entry.posted_at):
+            raise Rejected(
+                f"Outcome completed_at_utc ({comp_ts}) precedes decision posted_at ({dec_entry.posted_at})"
+            )
 
         with self.book._lock:
             cred_owner = self.book._conn.execute(
@@ -504,12 +1263,19 @@ class CathedralElevenEntryLedger:
         if delegation_mandate_ids:
             delegations = ((cred_owner, tuple(delegation_mandate_ids)),)
 
+        reason_json = format_outcome_reason(
+            outcome_status,
+            outcome_reason,
+            tool_idempotency_key=tool_idempotency_key,
+            execution_receipt_sha256=execution_receipt_sha256,
+        )
+
         if outcome_status == "ABORTED_FORGIVEN":
             e_forg = self.book.prepare_forgiveness_draft(
                 obligation_id=decision_entry_id,
                 author=author_party_id,
-                reason=f"[Cathedral:Outcome=ABORTED_FORGIVEN] {outcome_reason}",
-                posted_at=completed_at_utc,
+                reason=reason_json,
+                posted_at=comp_ts,
                 definition_version=dec_entry.definition_version,
                 entry_id=outcome_entry_id or f"{decision_entry_id}-forgiven",
             )
@@ -526,10 +1292,10 @@ class CathedralElevenEntryLedger:
             credit_account=ob["creditor_account"],
             amount_minor=amt,
             unit=ob["unit"],
-            posted_at=completed_at_utc,
+            posted_at=comp_ts,
             provenance=decision_entry_id,
             author=author_party_id,
-            reason=f"[Cathedral:Outcome=EXECUTED] {outcome_reason}",
+            reason=reason_json,
             consent=tuple(sorted({cred_owner, self.gate_party_id})),
             definition_version=dec_entry.definition_version,
             momentum_minor=None,
@@ -548,14 +1314,35 @@ class CathedralElevenEntryLedger:
             raise Rejected("Outcome receipt must have Axis 11 forgiveness in {'settled', 'forgiven'}")
         if signed_outcome.entry.discharges is None:
             raise Rejected("Outcome receipt must cite target decision_entry_id in discharges")
-        return self.book.post_francotrope(signed_outcome)
+
+        target_id = signed_outcome.entry.discharges
+
+        def _check_monotonic(cur: sqlite3.Cursor) -> None:
+            row = cur.execute(
+                "SELECT canonical_json FROM entries WHERE tenant_id=? AND entry_id=?",
+                (self.book.tenant_id, target_id),
+            ).fetchone()
+            if row is not None:
+                dec_obj = json.loads(row["canonical_json"])
+                if _parse_iso_utc(signed_outcome.entry.posted_at) < _parse_iso_utc(
+                    dec_obj["posted_at"]
+                ):
+                    raise Rejected(
+                        f"Outcome posted_at ({signed_outcome.entry.posted_at}) precedes "
+                        f"decision posted_at ({dec_obj['posted_at']})"
+                    )
+
+        return self.book.post_francotrope(signed_outcome, pre_validate_in_tx=_check_monotonic)
 
     # ------------------------------------------------------------------ Seam 3: Replayability / Checkpoints
 
-    def export_checkpoint_anchor(self, since_seq_no: int = 0) -> Tuple[CheckpointAnchor, List[Dict[str, Any]]]:
+    def export_checkpoint_anchor(
+        self, since_seq_no: int = 0
+    ) -> Tuple[CheckpointAnchor, List[Dict[str, Any]]]:
         """
-        Export an immutable `CheckpointAnchor` plus the raw hash-chain proof slice
+        Export an immutable unsigned `CheckpointAnchor` plus the raw hash-chain proof slice
         `(since_seq_no, tip_seq_no]` for Cathedral's external `checkpoint_verifier_server.py`.
+        Call `anchor.with_gate_signature(gate_kp)` out-of-process in the Gate signer before submission.
         """
         with self.book._lock:
             cur = self.book._conn.cursor()
@@ -620,17 +1407,32 @@ class CathedralElevenEntryLedger:
 
     def generate_cga001_debt_register(self, active_policy_version: str) -> CGA001DebtReport:
         """
-        Generate Cathedral's `CGA-001` Governance Debt Register across three deterministic lenses:
+        Generate Cathedral's `CGA-001` Governance Debt Register across four deterministic lenses:
           1. Full `GENESIS` cryptographic & 11-axis replay (`verify_francotrope_book`).
-          2. Orphaned / unclosed pre-execution Decision Receipts still standing `'owed'`.
-          3. Symmetric Axis-9 policy definition drift against `active_policy_version`.
+          2. 1:1 `cathedral_nonces` table parity against all `'owed'` decision entries (H4).
+          3. Orphaned / unclosed pre-execution Decision Receipts still standing `'owed'`
+             (enriched with any `EXECUTION_UNKNOWN` crash-limbo markers).
+          4. Symmetric Axis-9 policy definition drift against `active_policy_version`.
         """
         v_rep = self.book.verify_francotrope_book()
         unsettled: List[Dict[str, Any]] = []
         drifted: List[Dict[str, Any]] = []
+        integrity_errors: List[str] = list(v_rep.errors)
 
         with self.book._lock:
             cur = self.book._conn.cursor()
+
+            unknown_map: Dict[str, List[Dict[str, Any]]] = {}
+            for ev in cur.execute(
+                """
+                SELECT decision_entry_id, state, tool_idempotency_key, observed_at_utc, note
+                FROM cathedral_reconciliation_events
+                WHERE tenant_id=? ORDER BY event_seq ASC
+                """,
+                (self.book.tenant_id,),
+            ).fetchall():
+                unknown_map.setdefault(ev["decision_entry_id"], []).append(dict(ev))
+
             ob_rows = cur.execute(
                 """
                 SELECT obligation_entry_id, creditor_account, debtor_account,
@@ -644,24 +1446,65 @@ class CathedralElevenEntryLedger:
             for r in ob_rows:
                 rem = int(r["principal_minor"]) - int(r["discharged_minor"])
                 if rem > 0:
-                    unsettled.append(
-                        {
-                            "debt_type": "UNSETTLED_DECISION_RECEIPT",
-                            "decision_entry_id": r["obligation_entry_id"],
-                            "principal_account": r["creditor_account"],
-                            "remaining_minor": rem,
-                            "unit": r["unit"],
-                            "status": r["status"],
-                        }
-                    )
+                    item: Dict[str, Any] = {
+                        "debt_type": "UNSETTLED_DECISION_RECEIPT",
+                        "decision_entry_id": r["obligation_entry_id"],
+                        "principal_account": r["creditor_account"],
+                        "remaining_minor": rem,
+                        "unit": r["unit"],
+                        "status": r["status"],
+                    }
+                    if r["obligation_entry_id"] in unknown_map:
+                        item["reconciliation_state"] = "EXECUTION_UNKNOWN"
+                        item["reconciliation_events"] = unknown_map[r["obligation_entry_id"]]
+                    unsettled.append(item)
 
-            entry_ids = [
-                r["entry_id"]
-                for r in cur.execute(
-                    "SELECT entry_id FROM entries WHERE tenant_id=? ORDER BY seq_no ASC",
-                    (self.book.tenant_id,),
-                ).fetchall()
-            ]
+            entry_rows = cur.execute(
+                "SELECT entry_id, canonical_json FROM entries WHERE tenant_id=? ORDER BY seq_no ASC",
+                (self.book.tenant_id,),
+            ).fetchall()
+            entry_ids = [r["entry_id"] for r in entry_rows]
+
+            # H4: Cross-check cathedral_nonces 1:1 parity against all 'owed' entries
+            owed_entries: Dict[str, Dict[str, Any]] = {}
+            for r in entry_rows:
+                obj = json.loads(r["canonical_json"])
+                if obj.get("forgiveness") == "owed":
+                    owed_entries[r["entry_id"]] = obj
+
+            nonce_rows = cur.execute(
+                """
+                SELECT nonce, action_id, decision_entry_id, tool_name, reserved_at_utc
+                FROM cathedral_nonces WHERE tenant_id=?
+                """,
+                (self.book.tenant_id,),
+            ).fetchall()
+            nonce_by_dec = {r["decision_entry_id"]: dict(r) for r in nonce_rows}
+
+            for dec_id, obj in sorted(owed_entries.items()):
+                nrow = nonce_by_dec.get(dec_id)
+                if nrow is None:
+                    integrity_errors.append(
+                        f"Nonce parity failure: owed decision '{dec_id}' missing from cathedral_nonces"
+                    )
+                    continue
+                try:
+                    meta = json.loads(obj["reason"])
+                except (ValueError, TypeError):
+                    meta = None
+                if isinstance(meta, dict) and meta.get("schema") == "cathedral.action_op.v2":
+                    if (
+                        meta.get("nonce") != nrow["nonce"]
+                        or meta.get("action_id") != nrow["action_id"]
+                        or meta.get("tool_name") != nrow["tool_name"]
+                    ):
+                        integrity_errors.append(
+                            f"Nonce parity mismatch on '{dec_id}': cathedral_nonces != canonical entry metadata"
+                        )
+            for dec_id in sorted(set(nonce_by_dec) - set(owed_entries)):
+                integrity_errors.append(
+                    f"Orphan nonce row: cathedral_nonces references missing owed entry '{dec_id}'"
+                )
 
         for eid in entry_ids:
             diff = self.book.read(eid, active_policy_version)
@@ -678,39 +1521,47 @@ class CathedralElevenEntryLedger:
                     }
                 )
 
-        total_debt = len(unsettled) + len(drifted) + len(v_rep.errors)
+        replay_ok = v_rep.ok and len(integrity_errors) == 0
+        total_debt = len(unsettled) + len(drifted) + len(integrity_errors)
         report_payload = {
             "schema": "cathedral.cga001.11e.v1",
             "tenant_id": self.book.tenant_id,
             "active_policy_version": active_policy_version,
-            "replay_verified": v_rep.ok,
+            "replay_verified": replay_ok,
             "total_entries": v_rep.entry_count,
             "tip_chain_hash": v_rep.head_chain_hash,
             "unsettled_decisions": unsettled,
             "policy_drift_findings": drifted,
-            "integrity_errors": list(v_rep.errors),
+            "integrity_errors": integrity_errors,
             "total_governance_debt_items": total_debt,
-            "debt_free": total_debt == 0 and v_rep.ok,
+            "debt_free": total_debt == 0 and replay_ok,
         }
         digest = _sha256_hex(_canonical_json_dumps(report_payload))
 
         return CGA001DebtReport(
             tenant_id=self.book.tenant_id,
             active_policy_version=active_policy_version,
-            replay_verified=v_rep.ok,
+            replay_verified=replay_ok,
             total_entries=v_rep.entry_count,
             tip_chain_hash=v_rep.head_chain_hash,
             unsettled_decisions=tuple(unsettled),
             policy_drift_findings=tuple(drifted),
-            integrity_errors=v_rep.errors,
+            integrity_errors=tuple(integrity_errors),
             total_governance_debt_items=total_debt,
-            debt_free=(total_debt == 0 and v_rep.ok),
+            debt_free=(total_debt == 0 and replay_ok),
             report_sha256=digest,
         )
 
 
 def sign_francotrope_draft(draft: FrancotropeEntry, *keypairs: PartyKeypair) -> FrancotropeEntry:
-    """Out-of-process helper attaching one or more detached Ed25519 signatures to an unsigned draft."""
+    """
+    Out-of-process helper attaching one or more detached Ed25519 signatures to an unsigned draft.
+
+    Operational discipline (VASS Section 6 / Cathedral key separation): in production deployments,
+    invoke `sign_francotrope_draft(draft, agent_kp)` in the client/executor process and
+    `sign_francotrope_draft(draft_with_agent_sig, gate_kp)` in the separate Gate signer process—
+    never collocate Agent and Gate private keys in the same runtime memory space.
+    """
     signed_entry = draft.entry
     for kp in keypairs:
         signed_entry = signed_entry.with_signature(kp)
