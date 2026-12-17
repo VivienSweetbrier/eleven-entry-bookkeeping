@@ -13,13 +13,16 @@ Eleven-Entry Bookkeeping extends Luca Pacioli's double-entry arithmetic (1494) a
 ```bash
 pip install cryptography pytest
 
-# 1. Run the Cathedral v0.2 + CGA-001 Governance-Coupled 11E Demo
+# 1. Run the Booked Delegation Runtime + 6-Attack Adversarial Gauntlet (all 12 Rules & §9.1 Gateway)
+python demo_booked_delegation.py
+
+# 2. Run the Cathedral v0.2 + CGA-001 Governance-Coupled 11E Demo
 python demo_cathedral_11e.py
 
-# 2. Run the minimal v1 11-axis food-bank proof of concept
+# 3. Run the minimal v1 11-axis food-bank proof of concept
 python demo.py
 
-# 3. Run the full adversarial & NIST FIPS-205 KAT test suite
+# 4. Run the full adversarial, delegation, VASS & NIST FIPS-205 KAT test suite
 pytest -v
 ```
 
@@ -64,6 +67,7 @@ Designed to match Cathedral's (`cathedralgov.com`) exact `Python + cryptography 
 
 ## Repository Modules
 
+- `booked_delegation.py` & `demo_booked_delegation.py` — Working **Booked Delegation Enforcement Runtime** (`sweetbrier.si/11d/delegation`, §1–§9): all 5 authority seats, 8 lifecycle stages, 12 deterministic checker rules, monotonic server clock, cumulative budget/count/sliding-window rate caps across mandate chains, fresh-ID & fresh-key semantic duplicate rejection, restart-safe SQLite WAL `CapabilityProtectedTool` (§9.1 zero-ambient-authority gateway), prospective ancestor-propagating revocations, and sidecar-to-`BookV2` cryptographic parity audit.
 - `ledger_v2.py` — Production Eleven-Entry engine (`BookV2`, `EntryV2`, `PartyKeypair`, `Scrypt + AES-256-GCM` offline key backup ritual).
 - `nf11_francotrope.py` — `FrancotropeBook` & `DelegationMandate` chains + 4-standard (`SYSCOHADA` / `CPA-IGRF` / `OQLF` / `PCG`) accounting crosswalk.
 - `cathedral_11e_adapter.py` & `demo_cathedral_11e.py` — Cathedral `v0.2` + `CGA-001` sidecar adapter (atomic single-tx nonce/quota commits, conserved variable-cost settlements, authenticated persistent checkpoints, and structured Axis-7 premise provenance) and live CLI walkthrough.

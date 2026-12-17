@@ -1173,3 +1173,268 @@ def test_rule12_accountability_refuses_llm_tool_unnamed_and_default_custodian():
     enforcer.issue_mandate(m_ok, ledger_signer=w["enforcer_kp"])
     with pytest.raises(sqlite3.DatabaseError, match="UPDATE forbidden"):
         enforcer.book._conn.execute("UPDATE bd_mandates SET mandate_id='tampered' WHERE mandate_id='m-acc-ok'")
+
+
+def test_cto_fix1_rule08_fresh_idempotency_key_cannot_bypass_semantic_duplicate_and_reused_key_blocked():
+    w = _setup_world()
+    enforcer: BookedDelegationEnforcer = w["enforcer"]
+    clock: FakeClock = w["clock"]
+    m = _make_llm_mandate(w, mandate_id="m-dup-cto", max_total_actions=10, max_actions_per_window=10, review_gates=())
+    enforcer.issue_mandate(m, ledger_signer=w["enforcer_kp"])
+    clock.advance(minutes=2)
+    _activate_llm(w, m)
+
+    def _mk(aid: str, p_tag: str, a_tag: str, idem: Optional[str]) -> ActionProposal:
+        return ActionProposal(
+            action_id=aid,
+            mandate_id=m.mandate_id,
+            actor_id="llm.dash",
+            proposed_action="draft_email",
+            tool_name="compute.run",
+            data_class="public",
+            counterparty="alice@example.org",
+            jurisdiction="CA-MB",
+            parameters_hash=_sha(p_tag),
+            artifact_hash=_sha(a_tag),
+            expected_external_effect="Run step",
+            estimated_cost_minor=10,
+            idempotency_key=idem,
+            runtime_model_id="dash-sonnet",
+            runtime_model_version="2026-12-15",
+            runtime_configuration_hash=m.configuration_hash,
+            runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
+        )
+
+    enforcer.propose_and_mint_lease(_mk("a-1", "same-p", "same-a", "idem-1"), enforcer_signer=w["enforcer_kp"])
+
+    # Fresh action_id + FRESH idempotency_key on identical semantic action -> MUST FAIL!
+    with pytest.raises(DuplicateActionError, match="Duplicate action refused"):
+        enforcer.propose_and_mint_lease(_mk("a-2", "same-p", "same-a", "idem-BRAND-NEW"), enforcer_signer=w["enforcer_kp"])
+
+    # Fresh action_id + None idempotency_key on identical semantic action -> MUST FAIL!
+    with pytest.raises(DuplicateActionError, match="Duplicate action refused"):
+        enforcer.propose_and_mint_lease(_mk("a-3", "same-p", "same-a", None), enforcer_signer=w["enforcer_kp"])
+
+    # Different semantic action reusing existing idempotency_key -> MUST FAIL!
+    with pytest.raises(DuplicateActionError, match="Duplicate idempotency_key"):
+        enforcer.propose_and_mint_lease(_mk("a-4", "diff-p", "diff-a", "idem-1"), enforcer_signer=w["enforcer_kp"])
+
+
+def test_cto_fix2_sec9_tool_sqlite_persistence_blocks_replay_and_preserves_log_across_restart(tmp_path: Path):
+    w = _setup_world(tmp_path=tmp_path)
+    enforcer: BookedDelegationEnforcer = w["enforcer"]
+    clock: FakeClock = w["clock"]
+    tool_db = tmp_path / "mail_tool.db"
+
+    sink_v1 = CapabilityProtectedMailSink(
+        w["mail_tool_kp"],
+        w["enforcer_kp"].public_key_hex,
+        clock=clock,
+        db_path=tool_db,
+    )
+    m = _make_llm_mandate(w, mandate_id="m-restart-tool", review_gates=())
+    enforcer.issue_mandate(m, ledger_signer=w["enforcer_kp"])
+    clock.advance(minutes=2)
+    _activate_llm(w, m)
+
+    payload = canonical_mail_payload("alice@example.org", "Restart Test", "Persist consumed leases")
+    art_hash = hashlib.sha256(payload).hexdigest()
+    p = ActionProposal(
+        action_id="act-restart-1",
+        mandate_id=m.mandate_id,
+        actor_id="llm.dash",
+        proposed_action="send_email",
+        tool_name="mail.send",
+        data_class="business_correspondence",
+        counterparty="alice@example.org",
+        jurisdiction="CA-MB",
+        parameters_hash=_sha("restart-p"),
+        artifact_hash=art_hash,
+        expected_external_effect="Send once",
+        estimated_cost_minor=15,
+        runtime_model_id="dash-sonnet",
+        runtime_model_version="2026-12-15",
+        runtime_configuration_hash=m.configuration_hash,
+        runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
+    )
+    tok = enforcer.propose_and_mint_lease(p, enforcer_signer=w["enforcer_kp"], lease_ttl_seconds=60)
+    rec = sink_v1.send_mail(tok, recipient="alice@example.org", subject="Restart Test", body="Persist consumed leases", actual_cost_minor=15)
+    sink_v1.close()
+
+    # Full restart of the tool process while token is STILL unexpired
+    sink_v2 = CapabilityProtectedMailSink(
+        w["mail_tool_kp"],
+        w["enforcer_kp"].public_key_hex,
+        clock=clock,
+        db_path=tool_db,
+    )
+    try:
+        with pytest.raises(OffBooksBypassError, match="already consumed"):
+            sink_v2.send_mail(tok, recipient="alice@example.org", subject="Restart Test", body="Persist consumed leases", actual_cost_minor=15)
+
+        # Append-only trigger blocks deleting tool execution log
+        with pytest.raises(sqlite3.DatabaseError, match="DELETE forbidden"):
+            sink_v2._conn.execute("DELETE FROM tool_executions")
+
+        # Audit BEFORE receipt booking still detects unreceipted call across restart!
+        audit_before = enforcer.audit_book(protected_tools=(sink_v2,))
+        assert audit_before["off_the_books_clean"] is False
+        assert len(audit_before["unreceipted_tool_calls"]) == 1
+        assert audit_before["all_ok"] is False
+
+        # Booking receipt reconciles 1:1
+        enforcer.record_execution_receipt(rec, ledger_signer=w["enforcer_kp"])
+        audit_after = enforcer.audit_book(protected_tools=(sink_v2,))
+        assert audit_after["off_the_books_clean"] is True
+        assert audit_after["all_ok"] is True
+    finally:
+        sink_v2.close()
+
+
+def test_cto_fix3_rule06_retroactive_revocation_blocked_and_ancestor_revocation_propagates_to_child():
+    w = _setup_world()
+    enforcer: BookedDelegationEnforcer = w["enforcer"]
+    clock: FakeClock = w["clock"]
+    tool: CapabilityProtectedTool = w["compute_tool"]
+
+    parent = _make_llm_mandate(
+        w,
+        mandate_id="m-anc-parent",
+        allow_subdelegation=True,
+        max_subdelegation_depth=1,
+        in_flight_policy="halt",
+        review_gates=(),
+    )
+    enforcer.issue_mandate(parent, ledger_signer=w["enforcer_kp"])
+    clock.advance(minutes=2)
+    _activate_llm(w, parent)
+
+    # Rule 5: Child CANNOT weaken parent's in_flight_policy ('halt' -> 'complete')
+    weak_child = _make_llm_mandate(
+        w,
+        mandate_id="m-anc-child-weak",
+        parent_mandate_id="m-anc-parent",
+        delegator_id="llm.dash",
+        delegate_id="agent.subworker",
+        delegate_type="agent_system",
+        in_flight_policy="complete",
+        review_gates=(),
+        signers=(w["dash"], w["christopher"]),
+    )
+    with pytest.raises(AuthorityViolationError, match="weaken parent in_flight_policy"):
+        enforcer.issue_mandate(weak_child, ledger_signer=w["enforcer_kp"])
+
+    child = _make_llm_mandate(
+        w,
+        mandate_id="m-anc-child",
+        parent_mandate_id="m-anc-parent",
+        delegator_id="llm.dash",
+        delegate_id="agent.subworker",
+        delegate_type="agent_system",
+        in_flight_policy="halt",
+        review_gates=(),
+        signers=(w["dash"], w["christopher"]),
+    )
+    enforcer.issue_mandate(child, ledger_signer=w["enforcer_kp"])
+    _activate_llm(w, child)
+
+    # Lease + execute in-flight child action before parent is revoked
+    raw = b"child-inflight-work"
+    p_child = ActionProposal(
+        action_id="act-child-inflight",
+        mandate_id="m-anc-child",
+        actor_id="agent.subworker",
+        proposed_action="draft_email",
+        tool_name="compute.run",
+        data_class="public",
+        counterparty="alice@example.org",
+        jurisdiction="CA-MB",
+        parameters_hash=_sha("child-if-p"),
+        artifact_hash=hashlib.sha256(raw).hexdigest(),
+        expected_external_effect="Child work",
+        estimated_cost_minor=10,
+        runtime_model_id="dash-sonnet",
+        runtime_model_version="2026-12-15",
+        runtime_configuration_hash=child.configuration_hash,
+        runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
+    )
+    tok = enforcer.propose_and_mint_lease(p_child, enforcer_signer=w["enforcer_kp"])
+    rec = tool.invoke(tok, raw, actual_cost_minor=10)
+
+    # §4.7: Retroactive backdated revocation MUST fail!
+    clock.advance(seconds=10)
+    backdated_rev = RevocationNotice(
+        revocation_id="rev-backdated",
+        mandate_id="m-anc-parent",
+        revoker_id="christopher",
+        kind="revoked",
+        reason="Attempt retroactive rewrite",
+        effective_at=(clock() - timedelta(seconds=5)).isoformat().replace("+00:00", "Z"),
+    ).with_signature(w["christopher"])
+    with pytest.raises(TimingViolationError, match="strictly prospective"):
+        enforcer.revoke_or_suspend(backdated_rev, ledger_signer=w["enforcer_kp"])
+
+    # Prospective revocation of PARENT immediately propagates to child authority_at & in-flight halt
+    parent_rev = RevocationNotice(
+        revocation_id="rev-parent-now",
+        mandate_id="m-anc-parent",
+        revoker_id="christopher",
+        kind="revoked",
+        reason="Revoke entire delegation chain",
+        effective_at=clock().isoformat().replace("+00:00", "Z"),
+    ).with_signature(w["christopher"])
+    enforcer.revoke_or_suspend(parent_rev, ledger_signer=w["enforcer_kp"])
+
+    child_snap = enforcer.authority_at("m-anc-child")
+    assert child_snap.phase == "AFTER_REVOKED"
+    assert child_snap.execution_authority == "RETURNED_TO:christopher"
+
+    with pytest.raises(TimingViolationError, match="halted by mandate revocation"):
+        enforcer.record_execution_receipt(rec, ledger_signer=w["enforcer_kp"])
+
+
+def test_cto_fix4_audit_book_flags_breach_all_ok_false_and_detects_sidecar_sqlite_tamper(tmp_path: Path):
+    w = _setup_world(tmp_path=tmp_path)
+    enforcer: BookedDelegationEnforcer = w["enforcer"]
+    clock: FakeClock = w["clock"]
+    m = _make_llm_mandate(w, mandate_id="m-audit-cto", review_gates=())
+    enforcer.issue_mandate(m, ledger_signer=w["enforcer_kp"])
+    clock.advance(minutes=2)
+    _activate_llm(w, m)
+
+    # Part A: Rule 9 breach leaves ledger_integrity_ok=True, breach_free=False, all_ok=False
+    rogue = ExternalExecutionReceipt(
+        lease_id="lease-bogus",
+        action_id="act-audit-rogue",
+        mandate_id=m.mandate_id,
+        tool_name="compute.run",
+        tool_party_id="tool.compute",
+        tool_tx_id="rogue-tx-audit",
+        parameters_hash=_sha("rp"),
+        artifact_hash=_sha("ra"),
+        counterparty="alice@example.org",
+        actual_cost_minor=10,
+        result_hash=_sha("rr"),
+        executed_at=clock().isoformat().replace("+00:00", "Z"),
+    ).with_signature(w["compute_tool_kp"])
+    with pytest.raises(AuthorityViolationError, match="Cannot launder"):
+        enforcer.record_execution_receipt(rogue, ledger_signer=w["enforcer_kp"])
+
+    audit_breach = enforcer.audit_book()
+    assert audit_breach["ledger_integrity_ok"] is True
+    assert audit_breach["sidecar_parity_ok"] is True
+    assert audit_breach["breach_free"] is False
+    assert audit_breach["all_ok"] is False
+
+    # Part B: Out-of-band SQLite tamper of bd_mandates (after dropping trigger) caught by sidecar parity!
+    conn = sqlite3.connect(tmp_path / "delegation.db")
+    conn.execute("DROP TRIGGER bd_mandates_no_update")
+    conn.execute("UPDATE bd_mandates SET payload_json='{\"tampered\":true}' WHERE mandate_id='m-audit-cto'")
+    conn.commit()
+    conn.close()
+
+    audit_tampered = enforcer.audit_book()
+    assert audit_tampered["sidecar_parity_ok"] is False
+    assert audit_tampered["ledger_integrity_ok"] is False
+    assert audit_tampered["all_ok"] is False
+    assert any("bd_mandates['m-audit-cto']" in err for err in audit_tampered["sidecar_errors"])

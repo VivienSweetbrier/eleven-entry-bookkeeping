@@ -318,7 +318,7 @@ def main() -> int:
     )
     enforcer.propose_and_mint_lease(p_g1, enforcer_signer=enforcer_kp)
 
-    # A4: Fresh action_id duplicate
+    # A4: Fresh action_id + fresh idempotency_key semantic duplicate
     try:
         enforcer.propose_and_mint_lease(
             ActionProposal(
@@ -334,7 +334,7 @@ def main() -> int:
                 artifact_hash=art_hash,
                 expected_external_effect="Send",
                 estimated_cost_minor=5,
-                idempotency_key="gauntlet-1",
+                idempotency_key="gauntlet-BRAND-NEW-KEY",
                 runtime_model_id="dash-sonnet",
                 runtime_model_version="2026-12-15",
                 runtime_configuration_hash=cfg_hash,
