@@ -1,0 +1,492 @@
+# =============================================================================
+# Unified Sweetbrier 11D Booked Delegation Full-Stack Infrastructure Compose
+# Bridges isolated trust zones with zero network transitivity:
+#   - db_net (internal)           : 11D PostgreSQL 16 <-> enforcer ONLY
+#   - checkpoint_net (internal)   : checkpoint-verifier <-> enforcer ONLY
+#   - storage_net (internal)      : storage-vass <-> enforcer ONLY
+#   - gateway_net (internal)      : enforcer <-> tool-gateway, mcp-chassis, aladdin-worker
+#   - mcp_data_net (internal)     : mcp-postgres (pgvector), mcp-nats <-> mcp-chassis ONLY
+#   - aladdin_data_net (internal) : aladdin-postgres, aladdin-redis <-> aladdin-worker ONLY
+#   - edge_net (internal)         : tool-gateway ingress plane (zero direct DB access)
+# =============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_DB: bookkeeping_11d
+      POSTGRES_USER: pgadmin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./postgres/02_service_logins.sh:/docker-entrypoint-initdb.d/02_service_logins.sh:ro
+    networks:
+      - db_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pgadmin -d bookkeeping_11d"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  checkpoint-verifier:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.service
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CHECKPOINT_DB_PATH: /data/checkpoint/checkpoints.db
+      PINNED_GATE_PUBLIC_KEY_HEX: ${PINNED_GATE_PUBLIC_KEY_HEX:?PINNED_GATE_PUBLIC_KEY_HEX must be set}
+      PINNED_GATE_PUBKEY_SHA256: ${PINNED_GATE_PUBKEY_SHA256:?PINNED_GATE_PUBKEY_SHA256 must be set}
+    command:
+      - uvicorn
+      - infra.services.asgi_entrypoints:build_checkpoint_asgi
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    volumes:
+      - verifier_data:/data/checkpoint
+    networks:
+      - checkpoint_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status==200"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  enforcer:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.service
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      ENFORCER_ID: enforcer.prod
+      ENFORCER_TENANT_ID: ${ENFORCER_TENANT_ID:-booked-delegation-v1}
+      ENFORCER_DB_PATH: /data/enforcer/delegation.db
+      ENFORCER_KEYFILE_PATH: /run/secrets/enforcer.key.json
+      ENFORCER_KEY_PASSPHRASE_FILE: /run/secrets/enforcer.passphrase
+      ENFORCER_PUBLIC_KEY_HEX: ${ENFORCER_PUBLIC_KEY_HEX:?ENFORCER_PUBLIC_KEY_HEX must be set}
+      CHECKPOINT_VERIFIER_URL: http://checkpoint-verifier:8000
+      DATABASE_URL: postgresql://enforcer_role:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/bookkeeping_11d
+    command:
+      - uvicorn
+      - infra.services.asgi_entrypoints:build_enforcer_asgi
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      checkpoint-verifier:
+        condition: service_healthy
+    volumes:
+      - enforcer_data:/data/enforcer
+      - enforcer_keys:/run/secrets:ro
+    networks:
+      - db_net
+      - checkpoint_net
+      - gateway_net
+      - storage_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status==200"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  tool-gateway:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.service
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TOOL_NAME: payment.wire
+      TOOL_PARTY_ID: tool.gateway
+      TOOL_DB_PATH: /data/tool/tool.db
+      TOOL_KEYFILE_PATH: /run/secrets/tool.key.json
+      TOOL_KEY_PASSPHRASE_FILE: /run/secrets/tool.passphrase
+      TOOL_PUBLIC_KEY_HEX: ${TOOL_PUBLIC_KEY_HEX:?TOOL_PUBLIC_KEY_HEX must be set}
+      ENFORCER_ID: enforcer.prod
+      ENFORCER_TENANT_ID: ${ENFORCER_TENANT_ID:-booked-delegation-v1}
+      ENFORCER_URL: http://enforcer:8000
+      ENFORCER_PUBLIC_KEY_HEX: ${ENFORCER_PUBLIC_KEY_HEX:?ENFORCER_PUBLIC_KEY_HEX must be set}
+    command:
+      - uvicorn
+      - infra.services.asgi_entrypoints:build_tool_gateway_asgi
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    depends_on:
+      enforcer:
+        condition: service_healthy
+    volumes:
+      - tool_data:/data/tool
+      - tool_keys:/run/secrets:ro
+    networks:
+      - gateway_net
+      - edge_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status==200"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  storage-vass:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.service
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      STORAGE_OWNER_ID: storage.owner
+      STORAGE_PRINCIPAL_ID: principal.root
+      STORAGE_DB_PATH: /data/storage/storage_vass.db
+      STORAGE_OWNER_KEYFILE_PATH: /run/secrets/storage.key.json
+      STORAGE_OWNER_KEY_PASSPHRASE_FILE: /run/secrets/storage.passphrase
+      STORAGE_OWNER_PUBLIC_KEY_HEX: ${STORAGE_OWNER_PUBLIC_KEY_HEX:?STORAGE_OWNER_PUBLIC_KEY_HEX must be set}
+      STORAGE_PRINCIPAL_PUBLIC_KEY_HEX: ${STORAGE_PRINCIPAL_PUBLIC_KEY_HEX:?STORAGE_PRINCIPAL_PUBLIC_KEY_HEX must be set}
+      ENFORCER_PUBLIC_KEY_HEX: ${ENFORCER_PUBLIC_KEY_HEX:?ENFORCER_PUBLIC_KEY_HEX must be set}
+      STORAGE_Q_MAX: ${STORAGE_Q_MAX:-100000}
+      STORAGE_B_MAX: ${STORAGE_B_MAX:-64}
+    command:
+      - uvicorn
+      - infra.services.asgi_entrypoints:build_storage_vass_asgi
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    volumes:
+      - storage_data:/data/storage
+      - storage_keys:/run/secrets:ro
+    networks:
+      - storage_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status==200"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  mcp-nats:
+    image: nats:2.10-alpine
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - mcp_nats_data:/data
+    networks:
+      - mcp_data_net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  mcp-postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: sophia
+      POSTGRES_PASSWORD: ${MCP_POSTGRES_PASSWORD:?MCP_POSTGRES_PASSWORD must be set}
+      MCP_CHASSIS_DB_PASSWORD: ${MCP_CHASSIS_DB_PASSWORD:-${MCP_POSTGRES_PASSWORD:?MCP_POSTGRES_PASSWORD must be set}}
+      POSTGRES_DB: knowledge_games
+    volumes:
+      - mcp_pg_data:/var/lib/postgresql/data
+      - ../../mcp-chassis/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ../../mcp-chassis/02_service_logins.sh:/docker-entrypoint-initdb.d/02_service_logins.sh:ro
+    networks:
+      - mcp_data_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sophia -d knowledge_games"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  mcp-chassis:
+    build:
+      context: ../../mcp-chassis
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      MCP_DATABASE_URL: postgres://mcp_chassis_role:${MCP_CHASSIS_DB_PASSWORD:-${MCP_POSTGRES_PASSWORD:?MCP_POSTGRES_PASSWORD must be set}}@mcp-postgres:5432/knowledge_games?sslmode=disable
+      NATS_URL: nats://mcp-nats:4222
+      ENFORCER_URL: http://enforcer:8000
+      ENFORCER_ID: enforcer.prod
+      ENFORCER_TENANT_ID: ${ENFORCER_TENANT_ID:-booked-delegation-v1}
+      ENFORCER_PUBLIC_KEY_HEX: ${ENFORCER_PUBLIC_KEY_HEX:?ENFORCER_PUBLIC_KEY_HEX must be set}
+    depends_on:
+      mcp-postgres:
+        condition: service_healthy
+      mcp-nats:
+        condition: service_healthy
+      enforcer:
+        condition: service_healthy
+    networks:
+      - mcp_data_net
+      - gateway_net
+    healthcheck:
+      test: ["CMD", "/app/chassis", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  aladdin-postgres:
+    image: postgres:16.8-alpine
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_DB: ${ALADDIN_POSTGRES_DB:-sweetbrier_pilot}
+      POSTGRES_USER: ${ALADDIN_POSTGRES_USER:-sweetbrier_app}
+      POSTGRES_PASSWORD: ${ALADDIN_POSTGRES_PASSWORD:?ALADDIN_POSTGRES_PASSWORD must be set}
+      ALADDIN_WORKER_DB_PASSWORD: ${ALADDIN_WORKER_DB_PASSWORD:-${ALADDIN_POSTGRES_PASSWORD:?ALADDIN_POSTGRES_PASSWORD must be set}}
+    volumes:
+      - aladdin_pg_data:/var/lib/postgresql/data
+      - ../../aladdin-infra/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ../../aladdin-infra/02_service_logins.sh:/docker-entrypoint-initdb.d/02_service_logins.sh:ro
+    networks:
+      - aladdin_data_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ALADDIN_POSTGRES_USER:-sweetbrier_app} -d ${ALADDIN_POSTGRES_DB:-sweetbrier_pilot}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  aladdin-redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      REDISCLI_AUTH: ${ALADDIN_REDIS_PASSWORD:?ALADDIN_REDIS_PASSWORD must be set}
+    command: ["sh", "-c", "printf 'appendonly yes\\nmaxmemory 96mb\\nmaxmemory-policy allkeys-lru\\nrequirepass %s\\n' \"$$REDISCLI_AUTH\" | exec redis-server -"]
+    volumes:
+      - aladdin_redis_data:/data
+    networks:
+      - aladdin_data_net
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+
+  aladdin-worker:
+    build:
+      context: ../../aladdin-infra
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      aladdin-postgres:
+        condition: service_healthy
+      aladdin-redis:
+        condition: service_healthy
+      enforcer:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://aladdin_worker_role:${ALADDIN_WORKER_DB_PASSWORD:-${ALADDIN_POSTGRES_PASSWORD:?ALADDIN_POSTGRES_PASSWORD must be set}}@aladdin-postgres:5432/${ALADDIN_POSTGRES_DB:-sweetbrier_pilot}
+      ENFORCER_URL: http://enforcer:8000
+      ENFORCER_ID: enforcer.prod
+      ENFORCER_TENANT_ID: ${ENFORCER_TENANT_ID:-booked-delegation-v1}
+      ENFORCER_PUBLIC_KEY_HEX: ${ENFORCER_PUBLIC_KEY_HEX:?ENFORCER_PUBLIC_KEY_HEX must be set}
+      RECEIPT_DIR: /data/receipts
+      ALADDIN_ENGINE_DIR: /readonly/aladdin
+      MSA_QUEUE_DIR: /readonly/msa-queue
+    volumes:
+      - aladdin_receipts:/data/receipts
+      - ../../atechnique_site/aladdin:/readonly/aladdin:ro
+      - ../../atechnique_site/msa-queue:/readonly/msa-queue:ro
+    networks:
+      - aladdin_data_net
+      - gateway_net
+    command: ["--mode", "postgres-sync", "--target", "all", "--loop-interval-seconds", "21600"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import numpy, cryptography, httpx; print('ok')"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 512M
+
+volumes:
+  pg_data:
+  verifier_data:
+  enforcer_data:
+  enforcer_keys:
+  tool_data:
+  tool_keys:
+  storage_data:
+  storage_keys:
+  mcp_pg_data:
+  mcp_nats_data:
+  aladdin_pg_data:
+  aladdin_redis_data:
+  aladdin_receipts:
+
+networks:
+  db_net:
+    driver: bridge
+    internal: true
+  checkpoint_net:
+    driver: bridge
+    internal: true
+  gateway_net:
+    driver: bridge
+    internal: true
+  storage_net:
+    driver: bridge
+    internal: true
+  mcp_data_net:
+    driver: bridge
+    internal: true
+  aladdin_data_net:
+    driver: bridge
+    internal: true
+  edge_net:
+    driver: bridge
+    internal: true

@@ -1,0 +1,30 @@
+# Hardened non-root runtime image for isolated 11D trust-boundary services
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN groupadd --gid 10001 appuser && \
+    useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir \
+    "cryptography==44.0.0" \
+    "fastapi==0.115.6" \
+    "uvicorn[standard]==0.34.0" \
+    "httpx==0.28.1" \
+    "psycopg[binary]==3.2.4"
+
+COPY ledger.py ledger_v2.py nf11_francotrope.py pq_slh_dsa_fips205.py pq_ledger_v2.py cathedral_11e_adapter.py booked_delegation.py causal_owned_storage_vass.py /app/
+COPY infra/pg_backend.py /app/infra/pg_backend.py
+COPY infra/services /app/infra/services
+
+RUN mkdir -p /data/checkpoint /data/enforcer /data/tool /data/storage && \
+    touch /app/infra/__init__.py && \
+    chown -R 10001:10001 /app /data
+
+USER 10001:10001
+
+EXPOSE 8000

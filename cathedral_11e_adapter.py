@@ -175,6 +175,23 @@ class ActionOpProposal:
     premise_evidence_sha256: Optional[str] = None
     premise_attestation: Optional[str] = None
 
+    def _validate_premise_attestation(self) -> None:
+        if self.premise_attestation is None:
+            return
+        if self.premise_attestation not in VALID_PREMISE_ATTESTATIONS:
+            raise Rejected(
+                f"premise_attestation must be one of {VALID_PREMISE_ATTESTATIONS}, "
+                f"got {self.premise_attestation!r}"
+            )
+        if self.premise_attestation == "ARTIFACT_HASHED" and self.premise_evidence_sha256 is None:
+            raise Rejected(
+                "premise_attestation='ARTIFACT_HASHED' requires a 64-hex premise_evidence_sha256"
+            )
+        if self.premise_attestation == "UNVERIFIED_FREE_TEXT" and self.premise_evidence_sha256 is not None:
+            raise Rejected(
+                "premise_attestation='UNVERIFIED_FREE_TEXT' conflicts with supplied premise_evidence_sha256"
+            )
+
     def __post_init__(self) -> None:
         _require_non_empty_str(self.action_id, "action_id")
         _require_non_empty_str(self.nonce, "nonce")
@@ -198,26 +215,7 @@ class ActionOpProposal:
                 self.premise_evidence_sha256, "premise_evidence_sha256"
             )
             object.__setattr__(self, "premise_evidence_sha256", norm_hash)
-        if self.premise_attestation is not None:
-            if self.premise_attestation not in VALID_PREMISE_ATTESTATIONS:
-                raise Rejected(
-                    f"premise_attestation must be one of {VALID_PREMISE_ATTESTATIONS}, "
-                    f"got {self.premise_attestation!r}"
-                )
-            if (
-                self.premise_attestation == "ARTIFACT_HASHED"
-                and self.premise_evidence_sha256 is None
-            ):
-                raise Rejected(
-                    "premise_attestation='ARTIFACT_HASHED' requires a 64-hex premise_evidence_sha256"
-                )
-            if (
-                self.premise_attestation == "UNVERIFIED_FREE_TEXT"
-                and self.premise_evidence_sha256 is not None
-            ):
-                raise Rejected(
-                    "premise_attestation='UNVERIFIED_FREE_TEXT' conflicts with supplied premise_evidence_sha256"
-                )
+        self._validate_premise_attestation()
 
     @property
     def resolved_premise_attestation(self) -> str:
@@ -309,6 +307,38 @@ class ExternalCheckpointVerifier:
     plus independent Ed25519 signature replay over proof slices.
     """
 
+    @staticmethod
+    def _validate_pinned_gate_pub(
+        pinned_gate_public_key_hex: Optional[str], pinned_gate_pubkey_sha256: str
+    ) -> Optional[str]:
+        if pinned_gate_public_key_hex is None:
+            return None
+        pub_hex = _require_non_empty_str(
+            pinned_gate_public_key_hex, "pinned_gate_public_key_hex"
+        ).lower()
+        try:
+            pub_bytes = bytes.fromhex(pub_hex)
+            Ed25519PublicKey.from_public_bytes(pub_bytes)
+        except Exception as exc:
+            raise Rejected("ExternalVerifier: invalid pinned_gate_public_key_hex") from exc
+        if hashlib.sha256(pub_bytes).hexdigest() != pinned_gate_pubkey_sha256:
+            raise Rejected(
+                "ExternalVerifier: pinned_gate_public_key_hex does not match pinned_gate_pubkey_sha256"
+            )
+        return pub_hex
+
+    @staticmethod
+    def _resolve_require_gate_sig(
+        require_gate_signature: Optional[bool], pinned_pub: Optional[str]
+    ) -> bool:
+        if require_gate_signature is None:
+            return pinned_pub is not None
+        if require_gate_signature and pinned_pub is None:
+            raise Rejected(
+                "ExternalVerifier: require_gate_signature=True requires pinned_gate_public_key_hex"
+            )
+        return bool(require_gate_signature)
+
     def __init__(
         self,
         pinned_gate_pubkey_sha256: str,
@@ -323,31 +353,12 @@ class ExternalCheckpointVerifier:
         self.pinned_gate_pubkey_sha256 = _validate_sha256_hex(
             pinned_gate_pubkey_sha256, "pinned_gate_pubkey_sha256"
         )
-        self.pinned_gate_public_key_hex: Optional[str] = None
-        if pinned_gate_public_key_hex is not None:
-            pub_hex = _require_non_empty_str(
-                pinned_gate_public_key_hex, "pinned_gate_public_key_hex"
-            ).lower()
-            try:
-                pub_bytes = bytes.fromhex(pub_hex)
-                Ed25519PublicKey.from_public_bytes(pub_bytes)
-            except Exception as exc:
-                raise Rejected("ExternalVerifier: invalid pinned_gate_public_key_hex") from exc
-            if hashlib.sha256(pub_bytes).hexdigest() != self.pinned_gate_pubkey_sha256:
-                raise Rejected(
-                    "ExternalVerifier: pinned_gate_public_key_hex does not match pinned_gate_pubkey_sha256"
-                )
-            self.pinned_gate_public_key_hex = pub_hex
-
-        if require_gate_signature is None:
-            self.require_gate_signature = self.pinned_gate_public_key_hex is not None
-        else:
-            if require_gate_signature and self.pinned_gate_public_key_hex is None:
-                raise Rejected(
-                    "ExternalVerifier: require_gate_signature=True requires pinned_gate_public_key_hex"
-                )
-            self.require_gate_signature = bool(require_gate_signature)
-
+        self.pinned_gate_public_key_hex = self._validate_pinned_gate_pub(
+            pinned_gate_public_key_hex, self.pinned_gate_pubkey_sha256
+        )
+        self.require_gate_signature = self._resolve_require_gate_sig(
+            require_gate_signature, self.pinned_gate_public_key_hex
+        )
         self.require_chain_proof = bool(require_chain_proof)
         self.party_public_keys: Dict[str, str] = {
             k: v.lower() for k, v in (party_public_keys or {}).items()
@@ -474,86 +485,72 @@ class ExternalCheckpointVerifier:
         with self._lock:
             return self._submit_checkpoint_locked(anchor, entry_chain_proof)
 
-    def _submit_checkpoint_locked(
+    def _verify_single_proof_sig(
+        self, signer_id: str, sig_hex: str, receipt_sha256: str, running_seq: int
+    ) -> None:
+        pub_hex = self.party_public_keys.get(signer_id)
+        if pub_hex is None:
+            raise Rejected(f"ExternalVerifier: Unknown signer '{signer_id}' at seq_no={running_seq}")
+        if not verify_ed25519_receipt_signature(pub_hex, receipt_sha256, sig_hex):
+            raise Rejected(
+                f"ExternalVerifier: Invalid Ed25519 entry signature for '{signer_id}' at seq_no={running_seq}"
+            )
+
+    def _verify_proof_entry_signatures(self, row: Mapping[str, Any], running_seq: int) -> None:
+        if not self.require_entry_signatures:
+            return
+        sigs = json.loads(row["signatures_json"])
+        if not isinstance(sigs, dict) or not sigs:
+            raise Rejected(f"ExternalVerifier: Empty signatures_json at seq_no={running_seq}")
+        for signer_id, sig_hex in sigs.items():
+            self._verify_single_proof_sig(signer_id, sig_hex, row["receipt_sha256"], running_seq)
+
+    def _verify_single_proof_row(
+        self, row: Mapping[str, Any], running_seq: int, running_prev: str
+    ) -> str:
+        if int(row["seq_no"]) != running_seq:
+            raise Rejected(
+                f"ExternalVerifier: Proof sequence gap (expected {running_seq}, got {row['seq_no']})"
+            )
+        if row["prev_chain_hash"] != running_prev:
+            raise Rejected(
+                f"ExternalVerifier: Proof broken at seq_no={running_seq} (history rewrite/rollback)"
+            )
+        recomputed = FrancotropeBook._compute_chain_hash(
+            row["prev_chain_hash"], running_seq, row["receipt_sha256"], row["signatures_json"]
+        )
+        if recomputed != row["chain_hash"]:
+            raise Rejected(f"ExternalVerifier: Tampered chain_hash at seq_no={running_seq}")
+        self._verify_proof_entry_signatures(row, running_seq)
+        return recomputed
+
+    def _verify_forward_proof(
         self,
         anchor: CheckpointAnchor,
-        entry_chain_proof: Optional[Sequence[Dict[str, Any]]] = None,
-    ) -> Dict[str, Any]:
-        if anchor.gate_pubkey_sha256.lower() != self.pinned_gate_pubkey_sha256:
-            raise Rejected("ExternalVerifier: Gate public-key fingerprint mismatch")
-
-        if self.require_gate_signature:
-            assert self.pinned_gate_public_key_hex is not None
-            if not anchor.verify_gate_signature(self.pinned_gate_public_key_hex):
-                raise Rejected("ExternalVerifier: Missing or invalid Gate Ed25519 signature on CheckpointAnchor")
-
-        prev_seq = self._history[-1].seq_no if self._history else 0
-        prev_hash = self._chain_hashes_by_seq[prev_seq]
-
-        if anchor.seq_no < prev_seq:
-            raise Rejected(
-                f"ExternalVerifier: Rollback detected (anchor seq_no={anchor.seq_no} < {prev_seq})"
-            )
-        if anchor.seq_no == prev_seq:
-            if anchor.tip_chain_hash != prev_hash:
-                raise Rejected(
-                    f"ExternalVerifier: Equivocation/fork at seq_no={anchor.seq_no} "
-                    f"({anchor.tip_chain_hash} != {prev_hash})"
-                )
-            return {"accepted": True, "idempotent": True, "anchor_sha256": anchor.anchor_sha256()}
-
+        entry_chain_proof: Optional[Sequence[Dict[str, Any]]],
+        prev_seq: int,
+        prev_hash: str,
+    ) -> List[Tuple[int, str]]:
         if entry_chain_proof is None:
             if self.require_chain_proof:
                 raise Rejected(
                     "ExternalVerifier: entry_chain_proof required for forward checkpoint advancement (fail-closed)"
                 )
-            new_hashes: List[Tuple[int, str]] = [(anchor.seq_no, anchor.tip_chain_hash)]
-        else:
-            running_seq = prev_seq
-            running_prev = prev_hash
-            new_hashes = []
-            for row in entry_chain_proof:
-                running_seq += 1
-                if int(row["seq_no"]) != running_seq:
-                    raise Rejected(
-                        f"ExternalVerifier: Proof sequence gap (expected {running_seq}, got {row['seq_no']})"
-                    )
-                if row["prev_chain_hash"] != running_prev:
-                    raise Rejected(
-                        f"ExternalVerifier: Proof broken at seq_no={running_seq} (history rewrite/rollback)"
-                    )
-                recomputed = FrancotropeBook._compute_chain_hash(
-                    row["prev_chain_hash"],
-                    running_seq,
-                    row["receipt_sha256"],
-                    row["signatures_json"],
-                )
-                if recomputed != row["chain_hash"]:
-                    raise Rejected(f"ExternalVerifier: Tampered chain_hash at seq_no={running_seq}")
+            return [(anchor.seq_no, anchor.tip_chain_hash)]
+        running_seq = prev_seq
+        running_prev = prev_hash
+        new_hashes: List[Tuple[int, str]] = []
+        for row in entry_chain_proof:
+            running_seq += 1
+            running_prev = self._verify_single_proof_row(row, running_seq, running_prev)
+            new_hashes.append((running_seq, running_prev))
+        if running_seq != anchor.seq_no or running_prev != anchor.tip_chain_hash:
+            raise Rejected("ExternalVerifier: Proof slice does not reach claimed anchor tip")
+        return new_hashes
 
-                if self.require_entry_signatures:
-                    sigs = json.loads(row["signatures_json"])
-                    if not isinstance(sigs, dict) or not sigs:
-                        raise Rejected(f"ExternalVerifier: Empty signatures_json at seq_no={running_seq}")
-                    for signer_id, sig_hex in sigs.items():
-                        pub_hex = self.party_public_keys.get(signer_id)
-                        if pub_hex is None:
-                            raise Rejected(
-                                f"ExternalVerifier: Unknown signer '{signer_id}' at seq_no={running_seq}"
-                            )
-                        if not verify_ed25519_receipt_signature(
-                            pub_hex, row["receipt_sha256"], sig_hex
-                        ):
-                            raise Rejected(
-                                f"ExternalVerifier: Invalid Ed25519 entry signature for '{signer_id}' at seq_no={running_seq}"
-                            )
-
-                running_prev = recomputed
-                new_hashes.append((running_seq, recomputed))
-
-            if running_seq != anchor.seq_no or running_prev != anchor.tip_chain_hash:
-                raise Rejected("ExternalVerifier: Proof slice does not reach claimed anchor tip")
-
+    def _persist_checkpoint_locked(
+        self, anchor: CheckpointAnchor, new_hashes: Sequence[Tuple[int, str]]
+    ) -> None:
         self._conn.execute("BEGIN IMMEDIATE;")
         try:
             cur = self._conn.cursor()
@@ -592,8 +589,35 @@ class ExternalCheckpointVerifier:
                 pass
             raise
 
-        for seq_val, h_val in new_hashes:
-            self._chain_hashes_by_seq[seq_val] = h_val
+    def _verify_anchor_gate_auth(self, anchor: CheckpointAnchor) -> None:
+        if anchor.gate_pubkey_sha256.lower() != self.pinned_gate_pubkey_sha256:
+            raise Rejected("ExternalVerifier: Gate public-key fingerprint mismatch")
+        if self.require_gate_signature and not anchor.verify_gate_signature(str(self.pinned_gate_public_key_hex or "")):
+            raise Rejected("ExternalVerifier: Missing or invalid Gate Ed25519 signature on CheckpointAnchor")
+
+    def _submit_checkpoint_locked(
+        self,
+        anchor: CheckpointAnchor,
+        entry_chain_proof: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        self._verify_anchor_gate_auth(anchor)
+        prev_seq = self._history[-1].seq_no if self._history else 0
+        prev_hash = self._chain_hashes_by_seq[prev_seq]
+        if anchor.seq_no < prev_seq:
+            raise Rejected(
+                f"ExternalVerifier: Rollback detected (anchor seq_no={anchor.seq_no} < {prev_seq})"
+            )
+        if anchor.seq_no == prev_seq:
+            if anchor.tip_chain_hash != prev_hash:
+                raise Rejected(
+                    f"ExternalVerifier: Equivocation/fork at seq_no={anchor.seq_no} "
+                    f"({anchor.tip_chain_hash} != {prev_hash})"
+                )
+            return {"accepted": True, "idempotent": True, "anchor_sha256": anchor.anchor_sha256()}
+
+        new_hashes = self._verify_forward_proof(anchor, entry_chain_proof, prev_seq, prev_hash)
+        self._persist_checkpoint_locked(anchor, new_hashes)
+        self._chain_hashes_by_seq.update(new_hashes)
         self._history.append(anchor)
         return {
             "accepted": True,
@@ -973,6 +997,81 @@ class CathedralElevenEntryLedger:
             cur = self.book._conn.cursor()
             return self._compute_committed_minor_in_tx(cur, self.book.tenant_id, account_id, unit)
 
+    def _check_clock_and_revocations_in_tx(
+        self, cur: sqlite3.Cursor, proposal: ActionOpProposal, server_clock_utc: Optional[str]
+    ) -> None:
+        if server_clock_utc is None:
+            return
+        srv_dt = _parse_iso_utc(_validate_iso8601_aware(server_clock_utc, "server_clock_utc"))
+        prop_dt = _parse_iso_utc(proposal.proposed_at_utc)
+        skew = abs((srv_dt - prop_dt).total_seconds())
+        limit = self.max_clock_skew_seconds if self.max_clock_skew_seconds is not None else 30
+        if skew > limit:
+            raise Rejected(
+                f"Server clock skew exceeded: |server {server_clock_utc} - proposed {proposal.proposed_at_utc}| "
+                f"= {skew:.1f}s > {limit}s (backdating/time-travel refused)"
+            )
+        for mid in proposal.delegation_mandate_ids:
+            rev_row = cur.execute(
+                "SELECT revoked_at_utc FROM mandat_revocations WHERE tenant_id=? AND mandate_id=?",
+                (self.book.tenant_id, mid),
+            ).fetchone()
+            if rev_row is not None and srv_dt >= _parse_iso_utc(rev_row["revoked_at_utc"]):
+                raise Rejected(
+                    f"Mandate '{mid}' revoked at {rev_row['revoked_at_utc']} prior to server clock {server_clock_utc}"
+                )
+
+    def _check_policy_tool_allowlist_in_tx(self, cur: sqlite3.Cursor, proposal: ActionOpProposal) -> None:
+        if not self.enforce_policy_tool_keys:
+            return
+        def_row = cur.execute(
+            "SELECT terms_json FROM definitions WHERE tenant_id=? AND version_id=?",
+            (self.book.tenant_id, proposal.policy_definition_version),
+        ).fetchone()
+        if def_row is None:
+            raise Rejected(
+                f"Axis 9 unregistered policy_definition_version '{proposal.policy_definition_version}'"
+            )
+        terms = json.loads(def_row["terms_json"])
+        if proposal.tool_name not in terms:
+            raise Rejected(
+                f"Tool '{proposal.tool_name}' is not allowlisted in policy '{proposal.policy_definition_version}'"
+            )
+
+    def _check_single_mandate_tool_scope_in_tx(
+        self, cur: sqlite3.Cursor, mid: str, tool_name: str
+    ) -> None:
+        scope_row = cur.execute(
+            """
+            SELECT allowed_tools_json, signed_by_party_id, signature_hex
+            FROM cathedral_mandate_tool_scopes
+            WHERE tenant_id=? AND mandate_id=?
+            """,
+            (self.book.tenant_id, mid),
+        ).fetchone()
+        if scope_row is None:
+            return
+        tools = json.loads(scope_row["allowed_tools_json"])
+        p_row = cur.execute(
+            "SELECT public_key_hex FROM parties WHERE tenant_id=? AND party_id=?",
+            (self.book.tenant_id, scope_row["signed_by_party_id"]),
+        ).fetchone()
+        digest = _sha256_hex(
+            _canonical_json_dumps(
+                {"tenant_id": self.book.tenant_id, "mandate_id": mid, "allowed_tools": tools}
+            )
+        )
+        if p_row is None or not _verify_domain_signature(
+            p_row["public_key_hex"], TOOL_SCOPE_SIGNING_DOMAIN, digest, scope_row["signature_hex"]
+        ):
+            raise Rejected(f"Corrupted Ed25519 tool scope signature on mandate '{mid}'")
+        if tool_name not in tools:
+            raise Rejected(f"Mandate '{mid}' tool scope forbids tool '{tool_name}' (allowed: {tools})")
+
+    def _check_mandate_tool_scopes_in_tx(self, cur: sqlite3.Cursor, proposal: ActionOpProposal) -> None:
+        for mid in proposal.delegation_mandate_ids:
+            self._check_single_mandate_tool_scope_in_tx(cur, mid, proposal.tool_name)
+
     def _validate_policy_and_clock_in_tx(
         self,
         cur: sqlite3.Cursor,
@@ -980,86 +1079,14 @@ class CathedralElevenEntryLedger:
         *,
         server_clock_utc: Optional[str] = None,
     ) -> None:
-        # H5: Premise-evidence requirement (when strictly enabled)
         if self.require_premise_evidence and proposal.premise_evidence_sha256 is None:
             raise Rejected(
                 "Premise evidence required: supply 64-hex premise_evidence_sha256 "
                 "(require_premise_evidence=True)"
             )
-
-        # H4: Optional server-clock skew & post-revocation backdating check
-        if server_clock_utc is not None:
-            srv_dt = _parse_iso_utc(_validate_iso8601_aware(server_clock_utc, "server_clock_utc"))
-            prop_dt = _parse_iso_utc(proposal.proposed_at_utc)
-            skew = abs((srv_dt - prop_dt).total_seconds())
-            limit = self.max_clock_skew_seconds if self.max_clock_skew_seconds is not None else 30
-            if skew > limit:
-                raise Rejected(
-                    f"Server clock skew exceeded: |server {server_clock_utc} - proposed {proposal.proposed_at_utc}| "
-                    f"= {skew:.1f}s > {limit}s (backdating/time-travel refused)"
-                )
-            for mid in proposal.delegation_mandate_ids:
-                rev_row = cur.execute(
-                    "SELECT revoked_at_utc FROM mandat_revocations WHERE tenant_id=? AND mandate_id=?",
-                    (self.book.tenant_id, mid),
-                ).fetchone()
-                if rev_row is not None and srv_dt >= _parse_iso_utc(rev_row["revoked_at_utc"]):
-                    raise Rejected(
-                        f"Mandate '{mid}' revoked at {rev_row['revoked_at_utc']} prior to server clock {server_clock_utc}"
-                    )
-
-        # H4: Policy dictionary tool allowlist (when enabled)
-        if self.enforce_policy_tool_keys:
-            def_row = cur.execute(
-                "SELECT terms_json FROM definitions WHERE tenant_id=? AND version_id=?",
-                (self.book.tenant_id, proposal.policy_definition_version),
-            ).fetchone()
-            if def_row is None:
-                raise Rejected(
-                    f"Axis 9 unregistered policy_definition_version '{proposal.policy_definition_version}'"
-                )
-            terms = json.loads(def_row["terms_json"])
-            if proposal.tool_name not in terms:
-                raise Rejected(
-                    f"Tool '{proposal.tool_name}' is not allowlisted in policy '{proposal.policy_definition_version}'"
-                )
-
-        # H4: Signed per-mandate tool scope allowlist check
-        for mid in proposal.delegation_mandate_ids:
-            scope_row = cur.execute(
-                """
-                SELECT allowed_tools_json, signed_by_party_id, signature_hex
-                FROM cathedral_mandate_tool_scopes
-                WHERE tenant_id=? AND mandate_id=?
-                """,
-                (self.book.tenant_id, mid),
-            ).fetchone()
-            if scope_row is not None:
-                tools = json.loads(scope_row["allowed_tools_json"])
-                p_row = cur.execute(
-                    "SELECT public_key_hex FROM parties WHERE tenant_id=? AND party_id=?",
-                    (self.book.tenant_id, scope_row["signed_by_party_id"]),
-                ).fetchone()
-                digest = _sha256_hex(
-                    _canonical_json_dumps(
-                        {
-                            "tenant_id": self.book.tenant_id,
-                            "mandate_id": mid,
-                            "allowed_tools": tools,
-                        }
-                    )
-                )
-                if p_row is None or not _verify_domain_signature(
-                    p_row["public_key_hex"],
-                    TOOL_SCOPE_SIGNING_DOMAIN,
-                    digest,
-                    scope_row["signature_hex"],
-                ):
-                    raise Rejected(f"Corrupted Ed25519 tool scope signature on mandate '{mid}'")
-                if proposal.tool_name not in tools:
-                    raise Rejected(
-                        f"Mandate '{mid}' tool scope forbids tool '{proposal.tool_name}' (allowed: {tools})"
-                    )
+        self._check_clock_and_revocations_in_tx(cur, proposal, server_clock_utc)
+        self._check_policy_tool_allowlist_in_tx(cur, proposal)
+        self._check_mandate_tool_scopes_in_tx(cur, proposal)
 
     def _build_canonical_decision_draft(
         self, proposal: ActionOpProposal, *, provenance: str = "GENESIS"
@@ -1162,6 +1189,22 @@ class CathedralElevenEntryLedger:
 
         return self._build_canonical_decision_draft(proposal, provenance=provenance)
 
+    def _check_account_quota_in_tx(
+        self, cur: sqlite3.Cursor, account_id: str, unit: str, requested_minor: int
+    ) -> None:
+        quota_row = cur.execute(
+            """
+            SELECT max_cumulative_minor FROM cathedral_account_quotas
+            WHERE tenant_id=? AND account_id=? AND unit=?
+            """,
+            (self.book.tenant_id, account_id, unit),
+        ).fetchone()
+        if quota_row is None:
+            return
+        committed = self._compute_committed_minor_in_tx(cur, self.book.tenant_id, account_id, unit)
+        if committed + requested_minor > int(quota_row["max_cumulative_minor"]):
+            raise Rejected("Policy spend quota exceeded at commit time")
+
     def commit_signed_decision(
         self,
         proposal: ActionOpProposal,
@@ -1186,22 +1229,10 @@ class CathedralElevenEntryLedger:
                 raise Rejected(
                     f"Replay refused: nonce '{proposal.nonce}' or action '{proposal.action_id}' exists"
                 )
-
             self._validate_policy_and_clock_in_tx(cur, proposal, server_clock_utc=server_clock_utc)
-
-            quota_row = cur.execute(
-                """
-                SELECT max_cumulative_minor FROM cathedral_account_quotas
-                WHERE tenant_id=? AND account_id=? AND unit=?
-                """,
-                (self.book.tenant_id, proposal.principal_account_id, proposal.unit),
-            ).fetchone()
-            if quota_row is not None:
-                committed = self._compute_committed_minor_in_tx(
-                    cur, self.book.tenant_id, proposal.principal_account_id, proposal.unit
-                )
-                if committed + signed_draft.entry.amount_minor > int(quota_row["max_cumulative_minor"]):
-                    raise Rejected("Policy spend quota exceeded at commit time")
+            self._check_account_quota_in_tx(
+                cur, proposal.principal_account_id, proposal.unit, signed_draft.entry.amount_minor
+            )
 
         def _burn_nonce(cur: sqlite3.Cursor, _receipt_info: Dict[str, Any]) -> None:
             if _fault_before_nonce_insert is not None:

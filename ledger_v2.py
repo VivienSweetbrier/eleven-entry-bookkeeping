@@ -32,7 +32,7 @@ import warnings
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import serialization
@@ -131,7 +131,7 @@ def _b64u_encode(raw: bytes) -> str:
 
 
 def _canonical_json_dumps(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 def _sha256_hex(text: str) -> str:
@@ -170,6 +170,64 @@ def _now_utc_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _detect_legacy_axis3_reasons(doc: Mapping[str, Any]) -> List[str]:
+    reasons: List[str] = []
+    if doc.get("axis_map") in ("legacy_prose_axis3", "v1_prose"):
+        reasons.append(f"axis_map={doc.get('axis_map')!r}")
+    for legacy_key, alias_info in LEGACY_PROSE_AXIS_ALIASES.items():
+        if legacy_key in doc:
+            reasons.append(f"{legacy_key!r} -> {alias_info['canonical_axis']}")
+    axes_block = doc.get("axes")
+    if isinstance(axes_block, Mapping):
+        ax3 = axes_block.get("3", axes_block.get(3))
+        if ax3 in ("owed", "settled", "forgiven", "forgiveness") or (
+            isinstance(ax3, str) and ax3.lower() == "forgiveness"
+        ):
+            reasons.append("axes['3'] encodes legacy Axis 3 forgiveness (now Axis 11)")
+    return reasons
+
+
+def _apply_legacy_axis3_migration(
+    out: Dict[str, Any], axes_block: Any, reasons: Sequence[str]
+) -> List[str]:
+    if "3. forgiveness" in out:
+        out["forgiveness"] = out.pop("3. forgiveness")
+    if "4. amount" in out:
+        out.setdefault("amount_minor", out.pop("4. amount"))
+    if "index. posted_at" in out:
+        out["posted_at"] = out.pop("index. posted_at")
+    if "11. receipt" in out:
+        out["legacy_receipt_sha256"] = out.pop("11. receipt")
+    if isinstance(axes_block, Mapping):
+        ax3_val = axes_block.get("3", axes_block.get(3))
+        if ax3_val in VALID_FORGIVENESS_STATES and "forgiveness" not in out:
+            out["forgiveness"] = ax3_val
+        ax4_val = axes_block.get("4", axes_block.get(4))
+        if ax4_val is not None and "amount_minor" not in out and "amount" not in out:
+            out["amount_minor"] = ax4_val
+    out.pop("axis_map", None)
+    out.pop("axes", None)
+    out["canonical_axis_map"] = "Axis 11 = forgiveness"
+    msg = (
+        "Migrated legacy Axis-3 prose document loudly to canonical Axis 11 = forgiveness: "
+        + "; ".join(reasons)
+    )
+    warnings.warn(msg, LegacyAxisAliasWarning, stacklevel=3)
+    return [msg]
+
+
+def _normalize_legacy_amount_aliases(out: Dict[str, Any]) -> None:
+    if "amount_minor" not in out and "amount" in out:
+        amt = out.pop("amount")
+        if isinstance(amt, float) and math.isfinite(amt) and amt.is_integer():
+            raise Rejected(
+                f"Legacy float amount {amt!r} cannot convert silently; provide integer amount_minor"
+            )
+        out["amount_minor"] = amt
+    if "momentum_minor" not in out and "momentum" in out:
+        out["momentum_minor"] = out.pop("momentum")
+
+
 def resolve_entry_document(
     doc: Mapping[str, Any], *, allow_legacy_axis3_migration: bool = False
 ) -> Tuple[Dict[str, Any], List[str]]:
@@ -184,21 +242,7 @@ def resolve_entry_document(
     if not isinstance(doc, Mapping):
         raise Rejected("Entry document must be a mapping")
 
-    reasons: List[str] = []
-    if doc.get("axis_map") in ("legacy_prose_axis3", "v1_prose"):
-        reasons.append(f"axis_map={doc.get('axis_map')!r}")
-    for legacy_key in LEGACY_PROSE_AXIS_ALIASES:
-        if legacy_key in doc:
-            alias_info = LEGACY_PROSE_AXIS_ALIASES[legacy_key]
-            reasons.append(f"{legacy_key!r} -> {alias_info['canonical_axis']}")
-    axes_block = doc.get("axes")
-    if isinstance(axes_block, Mapping):
-        ax3 = axes_block.get("3", axes_block.get(3))
-        if ax3 in ("owed", "settled", "forgiven", "forgiveness") or (
-            isinstance(ax3, str) and ax3.lower() == "forgiveness"
-        ):
-            reasons.append("axes['3'] encodes legacy Axis 3 forgiveness (now Axis 11)")
-
+    reasons = _detect_legacy_axis3_reasons(doc)
     if reasons and not allow_legacy_axis3_migration:
         raise LegacyAxisAliasError(
             "Legacy Axis-3 prose schema detected ("
@@ -208,46 +252,8 @@ def resolve_entry_document(
         )
 
     out: Dict[str, Any] = dict(doc)
-    notices: List[str] = []
-
-    if reasons:
-        if "3. forgiveness" in out:
-            out["forgiveness"] = out.pop("3. forgiveness")
-        if "4. amount" in out:
-            raw_amt = out.pop("4. amount")
-            out.setdefault("amount_minor", raw_amt)
-        if "index. posted_at" in out:
-            out["posted_at"] = out.pop("index. posted_at")
-        if "11. receipt" in out:
-            out["legacy_receipt_sha256"] = out.pop("11. receipt")
-        if isinstance(axes_block, Mapping):
-            ax3_val = axes_block.get("3", axes_block.get(3))
-            if ax3_val in VALID_FORGIVENESS_STATES and "forgiveness" not in out:
-                out["forgiveness"] = ax3_val
-            ax4_val = axes_block.get("4", axes_block.get(4))
-            if ax4_val is not None and "amount_minor" not in out and "amount" not in out:
-                out["amount_minor"] = ax4_val
-        out.pop("axis_map", None)
-        out.pop("axes", None)
-        out["canonical_axis_map"] = "Axis 11 = forgiveness"
-        msg = (
-            "Migrated legacy Axis-3 prose document loudly to canonical Axis 11 = forgiveness: "
-            + "; ".join(reasons)
-        )
-        notices.append(msg)
-        warnings.warn(msg, LegacyAxisAliasWarning, stacklevel=2)
-
-    # Support `amount` integer alias on canonical dict inputs
-    if "amount_minor" not in out and "amount" in out:
-        amt = out.pop("amount")
-        if isinstance(amt, float) and math.isfinite(amt) and amt.is_integer():
-            raise Rejected(
-                f"Legacy float amount {amt!r} cannot convert silently; provide integer amount_minor"
-            )
-        out["amount_minor"] = amt
-    if "momentum_minor" not in out and "momentum" in out:
-        out["momentum_minor"] = out.pop("momentum")
-
+    notices = _apply_legacy_axis3_migration(out, doc.get("axes"), reasons) if reasons else []
+    _normalize_legacy_amount_aliases(out)
     return out, notices
 
 
@@ -477,6 +483,27 @@ class EntryV2:
     discharges: Optional[str] = None       # Target obligation entry_id when discharging owed balance
     signatures: Tuple[Tuple[str, str], ...] = ()  # Detached Ed25519 (party_id, sig_hex) pairs
 
+    @staticmethod
+    def _normalize_entry_signatures(raw_sigs: Any) -> Tuple[Tuple[str, str], ...]:
+        sig_items = raw_sigs.items() if isinstance(raw_sigs, Mapping) else raw_sigs
+        cleaned_sigs: Dict[str, str] = {}
+        for k, v in sig_items:
+            pk = _require_non_empty_str(k, "signatures key")
+            sv = _require_non_empty_str(v, f"signatures[{pk}]").lower()
+            cleaned_sigs[pk] = sv
+        return tuple(sorted(cleaned_sigs.items()))
+
+    @staticmethod
+    def _normalize_entry_discharges(forgiveness: str, discharges: Optional[str], prov: str) -> Optional[str]:
+        disch = _require_non_empty_str(discharges, "discharges") if discharges is not None else None
+        if forgiveness == "forgiven":
+            if disch is not None and disch != prov:
+                raise Rejected(
+                    "When Axis 11 forgiveness=='forgiven', discharges must match Axis 5 provenance"
+                )
+            disch = prov
+        return disch
+
     def __post_init__(self) -> None:
         eid = _require_non_empty_str(self.entry_id, "entry_id")
         if eid == "GENESIS":
@@ -495,42 +522,17 @@ class EntryV2:
 
         if isinstance(self.consent, str) or not isinstance(self.consent, Iterable):
             raise Rejected("Axis 8 (consent) must be a tuple/list of party_ids")
-        cleaned_consent = tuple(
-            sorted({_require_non_empty_str(p, "consent[]") for p in self.consent})
-        )
+        cleaned_consent = tuple(sorted({_require_non_empty_str(p, "consent[]") for p in self.consent}))
         def_ver = _require_non_empty_str(self.definition_version, "Axis 9 (definition_version)")
-
-        mom: Optional[int] = self.momentum_minor
-        if mom is not None:
-            mom = _require_pos_int_minor(mom, "Axis 10 (momentum_minor)")
-
+        mom = _require_pos_int_minor(self.momentum_minor, "Axis 10 (momentum_minor)") if self.momentum_minor is not None else None
         if self.forgiveness not in VALID_FORGIVENESS_STATES:
             raise Rejected(
                 f"Axis 11 (forgiveness) standing {self.forgiveness!r} is invalid; "
                 f"expected one of {VALID_FORGIVENESS_STATES}"
             )
-
         unit_clean = _require_non_empty_str(self.unit, "unit")
-        disch = self.discharges
-        if disch is not None:
-            disch = _require_non_empty_str(disch, "discharges")
-        if self.forgiveness == "forgiven":
-            if disch is not None and disch != prov:
-                raise Rejected(
-                    "When Axis 11 forgiveness=='forgiven', discharges must match Axis 5 provenance"
-                )
-            disch = prov
-
-        if isinstance(self.signatures, Mapping):
-            sig_items = self.signatures.items()
-        else:
-            sig_items = self.signatures
-        cleaned_sigs: Dict[str, str] = {}
-        for k, v in sig_items:
-            pk = _require_non_empty_str(k, "signatures key")
-            sv = _require_non_empty_str(v, f"signatures[{pk}]").lower()
-            cleaned_sigs[pk] = sv
-        sigs_tuple = tuple(sorted(cleaned_sigs.items()))
+        disch = self._normalize_entry_discharges(self.forgiveness, self.discharges, prov)
+        sigs_tuple = self._normalize_entry_signatures(self.signatures)
 
         object.__setattr__(self, "entry_id", eid)
         object.__setattr__(self, "debit_account", debit)
@@ -880,8 +882,163 @@ class BookV2:
         preimage = f"{prev_chain_hash}|{seq_no}|{receipt_sha256}|{sigs_json}"
         return _sha256_hex(preimage)
 
-    def _validate_in_tx(self, cur: sqlite3.Cursor, e: EntryV2) -> Optional[Dict[str, Any]]:
-        """Run all 11+ deterministic rules against current SQLite snapshot inside TX."""
+    def _fetch_provenance_node_in_tx(self, cur: sqlite3.Cursor, cursor_id: str) -> Dict[str, Any]:
+        p_row = cur.execute(
+            "SELECT canonical_json FROM entries WHERE tenant_id=? AND entry_id=?",
+            (self.tenant_id, cursor_id),
+        ).fetchone()
+        if p_row is None:
+            raise Rejected(f"Axis 5 provenance '{cursor_id}' is not in the book; chain dangles")
+        return dict(json.loads(p_row["canonical_json"]))
+
+    def _validate_provenance_in_tx(self, cur: sqlite3.Cursor, e: EntryV2) -> Optional[Dict[str, Any]]:
+        if e.provenance == e.entry_id:
+            raise Rejected("Axis 5 provenance is the entry itself (circular self-definition)")
+        seen: set[str] = set()
+        cursor_id = e.provenance
+        parent_payload: Optional[Dict[str, Any]] = None
+        while cursor_id != "GENESIS":
+            if cursor_id in seen:
+                raise Rejected("Axis 5 provenance chain is cyclic")
+            p_obj = self._fetch_provenance_node_in_tx(cur, cursor_id)
+            if parent_payload is None:
+                parent_payload = p_obj
+            seen.add(cursor_id)
+            cursor_id = p_obj["provenance"]
+        return parent_payload
+
+    def _compute_forgiven_obligation_in_tx(self, cur: sqlite3.Cursor, e: EntryV2) -> Dict[str, Any]:
+        if e.provenance == "GENESIS":
+            raise Rejected("Axis 11 forgiveness must rest on the owed obligation it releases")
+        ob_row = cur.execute(
+            "SELECT * FROM obligations WHERE tenant_id=? AND obligation_entry_id=?",
+            (self.tenant_id, e.provenance),
+        ).fetchone()
+        if ob_row is None:
+            raise Rejected(
+                "Axis 11 violation: parent entry never stood as an 'owed' obligation (counterfeit grace)"
+            )
+        remaining = int(ob_row["principal_minor"]) - int(ob_row["discharged_minor"])
+        if remaining <= 0 or ob_row["status"] in ("SETTLED", "FORGIVEN"):
+            raise Rejected(
+                f"Axis 11 discharge violation: obligation '{e.provenance}' already {ob_row['status']}; "
+                "forgiveness cannot be double-spent"
+            )
+        if (e.debit_account, e.credit_account, e.unit) != (
+            ob_row["debtor_account"],
+            ob_row["creditor_account"],
+            ob_row["unit"],
+        ):
+            raise Rejected("Axis 11 forgiveness must reverse creditor/debtor accounts and unit identically")
+        if e.amount_minor != remaining:
+            raise Rejected(
+                f"Axis 11 forgiveness must match exact remaining balance ({remaining} {ob_row['unit']}), got {e.amount_minor}"
+            )
+        history = json.loads(ob_row["discharge_history_json"])
+        history.append({"entry_id": e.entry_id, "type": "forgiven", "amount_minor": e.amount_minor})
+        return {
+            "mode": "UPDATE",
+            "obligation_entry_id": e.provenance,
+            "discharged_minor": int(ob_row["principal_minor"]),
+            "status": "FORGIVEN",
+            "history": history,
+        }
+
+    def _compute_settled_discharge_in_tx(self, cur: sqlite3.Cursor, e: EntryV2) -> Dict[str, Any]:
+        if e.forgiveness != "settled":
+            raise Rejected("Only 'settled' entries may cite `discharges` for repayment")
+        if e.discharges == e.entry_id:
+            raise Rejected("Entry cannot discharge itself")
+        ob_row = cur.execute(
+            "SELECT * FROM obligations WHERE tenant_id=? AND obligation_entry_id=?",
+            (self.tenant_id, e.discharges),
+        ).fetchone()
+        if ob_row is None:
+            raise Rejected(f"Discharge target '{e.discharges}' is not an open obligation")
+        remaining = int(ob_row["principal_minor"]) - int(ob_row["discharged_minor"])
+        if remaining <= 0 or ob_row["status"] in ("SETTLED", "FORGIVEN"):
+            raise Rejected(
+                f"Axis 11 discharge violation: obligation '{e.discharges}' is already {ob_row['status']}"
+            )
+        if (e.debit_account, e.credit_account, e.unit) != (
+            ob_row["debtor_account"],
+            ob_row["creditor_account"],
+            ob_row["unit"],
+        ):
+            raise Rejected("Repayment must reverse creditor/debtor accounts and match unit identically")
+        if e.amount_minor > remaining:
+            raise Rejected(f"Repayment amount {e.amount_minor} exceeds remaining balance {remaining}")
+        new_discharged = int(ob_row["discharged_minor"]) + e.amount_minor
+        new_status = "SETTLED" if new_discharged == int(ob_row["principal_minor"]) else "PARTIAL"
+        history = json.loads(ob_row["discharge_history_json"])
+        history.append({"entry_id": e.entry_id, "type": "settled", "amount_minor": e.amount_minor})
+        return {
+            "mode": "UPDATE",
+            "obligation_entry_id": e.discharges,
+            "discharged_minor": new_discharged,
+            "status": new_status,
+            "history": history,
+        }
+
+    def _compute_obligation_update_in_tx(self, cur: sqlite3.Cursor, e: EntryV2) -> Optional[Dict[str, Any]]:
+        if e.forgiveness == "forgiven":
+            return self._compute_forgiven_obligation_in_tx(cur, e)
+        if e.discharges is not None:
+            return self._compute_settled_discharge_in_tx(cur, e)
+        if e.forgiveness == "owed":
+            return {
+                "mode": "INSERT",
+                "obligation_entry_id": e.entry_id,
+                "creditor_account": e.debit_account,
+                "debtor_account": e.credit_account,
+                "unit": e.unit,
+                "principal_minor": e.amount_minor,
+            }
+        return None
+
+    def _verify_single_required_sig_in_tx(
+        self, cur: sqlite3.Cursor, party_id: str, sigs: Mapping[str, str], receipt_hex: str
+    ) -> None:
+        p_row = cur.execute(
+            "SELECT public_key_hex FROM parties WHERE tenant_id=? AND party_id=?",
+            (self.tenant_id, party_id),
+        ).fetchone()
+        if p_row is None:
+            raise Rejected(f"Axis 8 unknown party '{party_id}' in consent/author")
+        sig_hex = sigs.get(party_id)
+        if not sig_hex:
+            raise Rejected(f"Missing Ed25519 signature for required party '{party_id}'")
+        if not verify_ed25519_receipt_signature(p_row["public_key_hex"], receipt_hex, sig_hex):
+            raise Rejected(
+                f"Ed25519 signature failed for '{party_id}'; key mismatch or payload altered after signing"
+            )
+
+    def _verify_extra_sig_in_tx(
+        self, cur: sqlite3.Cursor, extra_party: str, sig_hex: str, receipt_hex: str
+    ) -> None:
+        p_row = cur.execute(
+            "SELECT public_key_hex FROM parties WHERE tenant_id=? AND party_id=?",
+            (self.tenant_id, extra_party),
+        ).fetchone()
+        if p_row is None or not verify_ed25519_receipt_signature(
+            p_row["public_key_hex"], receipt_hex, sig_hex
+        ):
+            raise Rejected(f"Invalid detached signature from '{extra_party}'")
+
+    def _verify_signatures_in_tx(self, cur: sqlite3.Cursor, e: EntryV2, needed: set[str]) -> None:
+        consent_set = set(e.consent)
+        if not needed.issubset(consent_set):
+            raise Rejected(f"Axis 8 consent missing parties: {sorted(needed - consent_set)}")
+        sigs = e.signatures_dict()
+        required_signers = needed | consent_set | {e.author}
+        receipt_hex = e.receipt()
+        for party_id in sorted(required_signers):
+            self._verify_single_required_sig_in_tx(cur, party_id, sigs, receipt_hex)
+        for extra_party, sig_hex in sigs.items():
+            if extra_party not in required_signers:
+                self._verify_extra_sig_in_tx(cur, extra_party, sig_hex, receipt_hex)
+
+    def _validate_registered_entities_in_tx(self, cur: sqlite3.Cursor, e: EntryV2) -> set[str]:
         dup = cur.execute(
             "SELECT 1 FROM entries WHERE tenant_id=? AND entry_id=?",
             (self.tenant_id, e.entry_id),
@@ -890,7 +1047,6 @@ class BookV2:
             raise Rejected(
                 f"id '{e.entry_id}' already posted; the book is append-only (corrections are new entries, never edits)"
             )
-
         deb_row = cur.execute(
             "SELECT owner_party_id FROM accounts WHERE tenant_id=? AND account_id=?",
             (self.tenant_id, e.debit_account),
@@ -903,14 +1059,12 @@ class BookV2:
             raise Rejected(
                 f"Axes 1 & 2 unknown account: debit={e.debit_account!r}, credit={e.credit_account!r}"
             )
-
         auth_row = cur.execute(
             "SELECT public_key_hex FROM parties WHERE tenant_id=? AND party_id=?",
             (self.tenant_id, e.author),
         ).fetchone()
         if auth_row is None:
             raise Rejected(f"Axis 6 unregistered author party '{e.author}'")
-
         def_row = cur.execute(
             "SELECT 1 FROM definitions WHERE tenant_id=? AND version_id=?",
             (self.tenant_id, e.definition_version),
@@ -919,159 +1073,20 @@ class BookV2:
             raise Rejected(
                 f"Axis 9 definition_version '{e.definition_version}' is not registered; unpinned meanings refused"
             )
+        return {deb_row["owner_party_id"], cred_row["owner_party_id"]}
 
-        # Axis 5: Acyclic provenance walk to GENESIS
-        if e.provenance == e.entry_id:
-            raise Rejected("Axis 5 provenance is the entry itself (circular self-definition)")
-        seen = set()
-        cursor_id = e.provenance
-        parent_payload: Optional[Dict[str, Any]] = None
-        while cursor_id != "GENESIS":
-            if cursor_id in seen:
-                raise Rejected("Axis 5 provenance chain is cyclic")
-            p_row = cur.execute(
-                "SELECT canonical_json FROM entries WHERE tenant_id=? AND entry_id=?",
-                (self.tenant_id, cursor_id),
-            ).fetchone()
-            if p_row is None:
-                raise Rejected(f"Axis 5 provenance '{cursor_id}' is not in the book; chain dangles")
-            p_obj = json.loads(p_row["canonical_json"])
-            if cursor_id == e.provenance:
-                parent_payload = p_obj
-            seen.add(cursor_id)
-            cursor_id = p_obj["provenance"]
-
-        # Axis 10: Momentum check (Axis 11 'forgiven' is sole lawful exception)
+    def _validate_in_tx(self, cur: sqlite3.Cursor, e: EntryV2) -> Optional[Dict[str, Any]]:
+        """Run all 11+ deterministic rules against current SQLite snapshot inside TX."""
+        needed = self._validate_registered_entities_in_tx(cur, e)
+        parent_payload = self._validate_provenance_in_tx(cur, e)
         if e.provenance != "GENESIS" and e.forgiveness != "forgiven" and parent_payload is not None:
             proj = parent_payload.get("momentum_minor")
             if proj is not None and proj != e.amount_minor:
                 raise Rejected(
                     f"Axis 10 trajectory broken: parent '{e.provenance}' projected {proj}, got {e.amount_minor}"
                 )
-
-        # Axis 11: One-Time Obligation Discharge & Provenance Conservation Rule
-        obligation_update: Optional[Dict[str, Any]] = None
-        if e.forgiveness == "forgiven":
-            if e.provenance == "GENESIS":
-                raise Rejected("Axis 11 forgiveness must rest on the owed obligation it releases")
-            ob_row = cur.execute(
-                "SELECT * FROM obligations WHERE tenant_id=? AND obligation_entry_id=?",
-                (self.tenant_id, e.provenance),
-            ).fetchone()
-            if ob_row is None:
-                raise Rejected(
-                    "Axis 11 violation: parent entry never stood as an 'owed' obligation (counterfeit grace)"
-                )
-            remaining = int(ob_row["principal_minor"]) - int(ob_row["discharged_minor"])
-            if remaining <= 0 or ob_row["status"] in ("SETTLED", "FORGIVEN"):
-                raise Rejected(
-                    f"Axis 11 discharge violation: obligation '{e.provenance}' already {ob_row['status']}; "
-                    "forgiveness cannot be double-spent"
-                )
-            if (e.debit_account, e.credit_account, e.unit) != (
-                ob_row["debtor_account"],
-                ob_row["creditor_account"],
-                ob_row["unit"],
-            ):
-                raise Rejected(
-                    "Axis 11 forgiveness must reverse creditor/debtor accounts and unit identically"
-                )
-            if e.amount_minor != remaining:
-                raise Rejected(
-                    f"Axis 11 forgiveness must match exact remaining balance ({remaining} {ob_row['unit']}), got {e.amount_minor}"
-                )
-            history = json.loads(ob_row["discharge_history_json"])
-            history.append({"entry_id": e.entry_id, "type": "forgiven", "amount_minor": e.amount_minor})
-            obligation_update = {
-                "mode": "UPDATE",
-                "obligation_entry_id": e.provenance,
-                "discharged_minor": int(ob_row["principal_minor"]),
-                "status": "FORGIVEN",
-                "history": history,
-            }
-        elif e.discharges is not None:
-            if e.forgiveness != "settled":
-                raise Rejected("Only 'settled' entries may cite `discharges` for repayment")
-            if e.discharges == e.entry_id:
-                raise Rejected("Entry cannot discharge itself")
-            ob_row = cur.execute(
-                "SELECT * FROM obligations WHERE tenant_id=? AND obligation_entry_id=?",
-                (self.tenant_id, e.discharges),
-            ).fetchone()
-            if ob_row is None:
-                raise Rejected(f"Discharge target '{e.discharges}' is not an open obligation")
-            remaining = int(ob_row["principal_minor"]) - int(ob_row["discharged_minor"])
-            if remaining <= 0 or ob_row["status"] in ("SETTLED", "FORGIVEN"):
-                raise Rejected(
-                    f"Axis 11 discharge violation: obligation '{e.discharges}' is already {ob_row['status']}"
-                )
-            if (e.debit_account, e.credit_account, e.unit) != (
-                ob_row["debtor_account"],
-                ob_row["creditor_account"],
-                ob_row["unit"],
-            ):
-                raise Rejected(
-                    "Repayment must reverse creditor/debtor accounts and match unit identically"
-                )
-            if e.amount_minor > remaining:
-                raise Rejected(
-                    f"Repayment amount {e.amount_minor} exceeds remaining balance {remaining}"
-                )
-            new_discharged = int(ob_row["discharged_minor"]) + e.amount_minor
-            new_status = "SETTLED" if new_discharged == int(ob_row["principal_minor"]) else "PARTIAL"
-            history = json.loads(ob_row["discharge_history_json"])
-            history.append({"entry_id": e.entry_id, "type": "settled", "amount_minor": e.amount_minor})
-            obligation_update = {
-                "mode": "UPDATE",
-                "obligation_entry_id": e.discharges,
-                "discharged_minor": new_discharged,
-                "status": new_status,
-                "history": history,
-            }
-        elif e.forgiveness == "owed":
-            obligation_update = {
-                "mode": "INSERT",
-                "obligation_entry_id": e.entry_id,
-                "creditor_account": e.debit_account,
-                "debtor_account": e.credit_account,
-                "unit": e.unit,
-                "principal_minor": e.amount_minor,
-            }
-
-        # Axis 8 + Envelope Seal: Bilateral Consent & Ed25519 Signature Verification
-        needed = {deb_row["owner_party_id"], cred_row["owner_party_id"]}
-        consent_set = set(e.consent)
-        if not needed.issubset(consent_set):
-            raise Rejected(f"Axis 8 consent missing parties: {sorted(needed - consent_set)}")
-
-        sigs = e.signatures_dict()
-        required_signers = needed | consent_set | {e.author}
-        receipt_hex = e.receipt()
-        for party_id in sorted(required_signers):
-            p_row = cur.execute(
-                "SELECT public_key_hex FROM parties WHERE tenant_id=? AND party_id=?",
-                (self.tenant_id, party_id),
-            ).fetchone()
-            if p_row is None:
-                raise Rejected(f"Axis 8 unknown party '{party_id}' in consent/author")
-            sig_hex = sigs.get(party_id)
-            if not sig_hex:
-                raise Rejected(f"Missing Ed25519 signature for required party '{party_id}'")
-            if not verify_ed25519_receipt_signature(p_row["public_key_hex"], receipt_hex, sig_hex):
-                raise Rejected(
-                    f"Ed25519 signature failed for '{party_id}'; key mismatch or payload altered after signing"
-                )
-        for extra_party, sig_hex in sigs.items():
-            if extra_party not in required_signers:
-                p_row = cur.execute(
-                    "SELECT public_key_hex FROM parties WHERE tenant_id=? AND party_id=?",
-                    (self.tenant_id, extra_party),
-                ).fetchone()
-                if p_row is None or not verify_ed25519_receipt_signature(
-                    p_row["public_key_hex"], receipt_hex, sig_hex
-                ):
-                    raise Rejected(f"Invalid detached signature from '{extra_party}'")
-
+        obligation_update = self._compute_obligation_update_in_tx(cur, e)
+        self._verify_signatures_in_tx(cur, e, needed)
         return obligation_update
 
     def post(self, e: EntryV2) -> Dict[str, Any]:

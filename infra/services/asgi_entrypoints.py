@@ -1,0 +1,174 @@
+"""Container ASGI entrypoints using persistent encrypted Ed25519 keyfiles and Postgres 16 mirroring."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+from typing import List, Optional
+
+from fastapi import FastAPI
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from booked_delegation import BookedDelegationEnforcer, CapabilityProtectedTool  # noqa: E402
+from cathedral_11e_adapter import ExternalCheckpointVerifier  # noqa: E402
+
+from infra.pg_backend import (  # noqa: E402
+    PostgresCheckpointStore,
+    PostgresDelegationMirror,
+    PostgresToolStore,
+    open_serializable_connection,
+)
+from infra.services.checkpoint_service import RemoteCheckpointClient, create_checkpoint_app  # noqa: E402
+from infra.services.enforcer_service import create_enforcer_app, make_http_revocation_checker  # noqa: E402
+from infra.services.key_custody import load_service_keypair  # noqa: E402
+from infra.services.storage_vass_service import (  # noqa: E402
+    PersistentCausalStorageVASS,
+    create_storage_vass_app,
+)
+from infra.services.tool_gateway_service import create_tool_gateway_app  # noqa: E402
+
+
+def _parse_csv_keys(raw: Optional[str]) -> List[str]:
+    if not raw or not raw.strip():
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def build_checkpoint_asgi() -> FastAPI:
+    db_path = os.environ.get("CHECKPOINT_DB_PATH", "/data/checkpoint/checkpoints.db")
+    gate_pub = os.environ["PINNED_GATE_PUBLIC_KEY_HEX"]
+    gate_sha = os.environ["PINNED_GATE_PUBKEY_SHA256"]
+    tenant_id = os.environ.get("ENFORCER_TENANT_ID", "booked-delegation-v1")
+    verifier = ExternalCheckpointVerifier(
+        gate_sha,
+        pinned_gate_public_key_hex=gate_pub,
+        db_path=db_path,
+    )
+    cp_dsn = os.environ.get("CHECKPOINT_DATABASE_URL", "").strip()
+    pg_store = (
+        PostgresCheckpointStore(lambda: open_serializable_connection(cp_dsn), tenant_id=tenant_id)
+        if cp_dsn
+        else None
+    )
+    return create_checkpoint_app(verifier, pg_checkpoint_store=pg_store)
+
+
+def build_enforcer_asgi() -> FastAPI:
+    enforcer_id = os.environ.get("ENFORCER_ID", "enforcer.prod")
+    tenant_id = os.environ.get("ENFORCER_TENANT_ID", "booked-delegation-v1")
+    db_path = os.environ.get("ENFORCER_DB_PATH", "/data/enforcer/delegation.db")
+    checkpoint_url = os.environ.get("CHECKPOINT_VERIFIER_URL")
+    kp = load_service_keypair(
+        keyfile_path=os.environ["ENFORCER_KEYFILE_PATH"],
+        passphrase_file=os.environ.get("ENFORCER_KEY_PASSPHRASE_FILE"),
+        passphrase_env="ENFORCER_KEY_PASSPHRASE",
+        expected_party_id=enforcer_id,
+        expected_public_key_hex=os.environ.get("ENFORCER_PUBLIC_KEY_HEX"),
+    )
+    client = RemoteCheckpointClient(checkpoint_url) if checkpoint_url else None
+    enforcer = BookedDelegationEnforcer(
+        kp.party_id,
+        kp.public_key_hex,
+        db_path=db_path,
+        tenant_id=tenant_id,
+        checkpoint_verifier=client,
+    )
+    db_url = os.environ.get("DATABASE_URL", "").strip()
+    pg_mirror = (
+        PostgresDelegationMirror(lambda: open_serializable_connection(db_url), tenant_id=enforcer.tenant_id)
+        if db_url
+        else None
+    )
+    extra_admins = _parse_csv_keys(os.environ.get("ENFORCER_ADMIN_PUBLIC_KEYS_HEX"))
+    fail_closed_mirror = os.environ.get("PG_MIRROR_FAIL_CLOSED", "1").strip() != "0"
+    return create_enforcer_app(
+        enforcer,
+        ledger_signer=kp,
+        pg_mirror=pg_mirror,
+        admin_public_keys_hex=extra_admins,
+        fail_closed_mirror=fail_closed_mirror,
+        require_admin_auth=True,
+    )
+
+
+def build_tool_gateway_asgi() -> FastAPI:
+    db_path = os.environ.get("TOOL_DB_PATH", "/data/tool/tool.db")
+    tool_name = os.environ.get("TOOL_NAME", "payment.wire")
+    tool_party_id = os.environ.get("TOOL_PARTY_ID", "tool.gateway")
+    enforcer_id = os.environ.get("ENFORCER_ID", "enforcer.prod")
+    tenant_id = os.environ.get("ENFORCER_TENANT_ID", "booked-delegation-v1")
+    enforcer_url = os.environ["ENFORCER_URL"]
+    enforcer_pub = os.environ["ENFORCER_PUBLIC_KEY_HEX"]
+    tool_kp = load_service_keypair(
+        keyfile_path=os.environ["TOOL_KEYFILE_PATH"],
+        passphrase_file=os.environ.get("TOOL_KEY_PASSPHRASE_FILE"),
+        passphrase_env="TOOL_KEY_PASSPHRASE",
+        expected_party_id=tool_party_id,
+        expected_public_key_hex=os.environ.get("TOOL_PUBLIC_KEY_HEX"),
+    )
+    tool = CapabilityProtectedTool(
+        tool_name,
+        tool_kp,
+        enforcer_pub,
+        db_path=db_path,
+        revocation_checker=make_http_revocation_checker(
+            enforcer_url,
+            enforcer_public_key_hex=enforcer_pub,
+            expected_enforcer_id=enforcer_id,
+            expected_tenant_id=tenant_id,
+        ),
+        require_parameters_bytes=True,
+    )
+    tool_dsn = os.environ.get("TOOL_DATABASE_URL", "").strip()
+    pg_tool_store = (
+        PostgresToolStore(lambda: open_serializable_connection(tool_dsn), tenant_id=tenant_id)
+        if tool_dsn
+        else None
+    )
+    extra_auditors = _parse_csv_keys(os.environ.get("TOOL_AUDITOR_PUBLIC_KEYS_HEX"))
+    return create_tool_gateway_app(
+        tool,
+        expected_enforcer_id=enforcer_id,
+        auditor_public_keys_hex=extra_auditors,
+        require_audit_auth=True,
+        pg_tool_store=pg_tool_store,
+    )
+
+
+def build_storage_vass_asgi() -> FastAPI:
+    owner_id = os.environ.get("STORAGE_OWNER_ID", "storage.owner")
+    principal_id = os.environ.get("STORAGE_PRINCIPAL_ID", "principal.root")
+    principal_pub_hex = os.environ["STORAGE_PRINCIPAL_PUBLIC_KEY_HEX"]
+    db_path = os.environ.get("STORAGE_DB_PATH", "/data/storage/storage_vass.db")
+    q_max = int(os.environ.get("STORAGE_Q_MAX", "100000"))
+    b_max = int(os.environ.get("STORAGE_B_MAX", "64"))
+    owner_kp = load_service_keypair(
+        keyfile_path=os.environ["STORAGE_OWNER_KEYFILE_PATH"],
+        passphrase_file=os.environ.get("STORAGE_OWNER_KEY_PASSPHRASE_FILE"),
+        passphrase_env="STORAGE_OWNER_KEY_PASSPHRASE",
+        expected_party_id=owner_id,
+        expected_public_key_hex=os.environ.get("STORAGE_OWNER_PUBLIC_KEY_HEX"),
+    )
+    store = PersistentCausalStorageVASS(
+        db_path,
+        q_max=q_max,
+        b_max=b_max,
+        owner_id=owner_kp.party_id,
+        principal_id=principal_id,
+        owner_pub_hex=owner_kp.public_key_hex,
+        principal_pub_hex=principal_pub_hex,
+    )
+    caller_keys = _parse_csv_keys(os.environ.get("STORAGE_AUTHORIZED_CALLER_PUBLIC_KEYS_HEX"))
+    enf_pub = os.environ.get("ENFORCER_PUBLIC_KEY_HEX", "").strip()
+    if enf_pub and enf_pub != "00":
+        caller_keys.append(enf_pub)
+    return create_storage_vass_app(
+        store,
+        owner_signer=owner_kp,
+        principal_pub_hex=principal_pub_hex,
+        authorized_caller_public_keys_hex=caller_keys,
+        require_caller_auth=True,
+    )
