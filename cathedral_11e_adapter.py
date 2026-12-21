@@ -695,6 +695,7 @@ class CathedralElevenEntryLedger:
         require_premise_evidence: bool = False,
         freeze_quotas_after_genesis: bool = False,
         max_clock_skew_seconds: Optional[int] = None,
+        allow_historical_replay: bool = False,
     ) -> None:
         self.book = FrancotropeBook(db_path=db_path, tenant_id=tenant_id)
         self.gate_party_id = _require_non_empty_str(gate_party_id, "gate_party_id")
@@ -711,6 +712,7 @@ class CathedralElevenEntryLedger:
         self.require_premise_evidence = bool(require_premise_evidence)
         self.freeze_quotas_after_genesis = bool(freeze_quotas_after_genesis)
         self.max_clock_skew_seconds = max_clock_skew_seconds
+        self.allow_historical_replay = bool(allow_historical_replay)
 
         self.book.register_party(self.gate_party_id, self.gate_public_key_hex)
         self.book.register_account(self.gate_escrow_account_id, self.gate_party_id)
@@ -1066,6 +1068,7 @@ class CathedralElevenEntryLedger:
         mid: str,
         prop_dt: datetime,
         srv_dt: Optional[datetime],
+        live_now_dt: datetime,
         rev_check_dt: datetime,
         eff_clock_str: Optional[str],
         proposed_at_utc: str,
@@ -1092,6 +1095,11 @@ class CathedralElevenEntryLedger:
                 f"Server clock {eff_clock_str} outside mandate '{mid}' validity window "
                 f"[{mandate.issued_at}, {mandate.expires_at})"
             )
+        if not self.allow_historical_replay and (live_now_dt < iss_dt or live_now_dt >= exp_dt):
+            raise Rejected(
+                f"Live clock {eff_clock_str or _now_utc_iso()} outside mandate '{mid}' validity window "
+                f"[{mandate.issued_at}, {mandate.expires_at}) (expired/future mandate backdating/pre-spending refused)"
+            )
 
     def _check_clock_and_revocations_in_tx(
         self, cur: sqlite3.Cursor, proposal: ActionOpProposal, server_clock_utc: Optional[str]
@@ -1114,7 +1122,7 @@ class CathedralElevenEntryLedger:
         rev_check_dt = max(prop_dt, live_now_dt)
         for mid in proposal.delegation_mandate_ids:
             self._check_single_mandate_clock_and_revocation_in_tx(
-                cur, mid, prop_dt, srv_dt, rev_check_dt, eff_clock_str, proposal.proposed_at_utc
+                cur, mid, prop_dt, srv_dt, live_now_dt, rev_check_dt, eff_clock_str, proposal.proposed_at_utc
             )
 
     def _check_policy_tool_allowlist_in_tx(self, cur: sqlite3.Cursor, proposal: ActionOpProposal) -> None:

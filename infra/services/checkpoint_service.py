@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import sys
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 import httpx
@@ -137,6 +138,7 @@ class RemoteCheckpointClient:
         self,
         base_url: str,
         *,
+        tenant_id: Optional[str] = None,
         caller_signer: Optional[PartyKeypair] = None,
         audience: str = "checkpoint-verifier:booked-delegation-v1",
         clock: Optional[Callable[[], datetime]] = None,
@@ -144,11 +146,17 @@ class RemoteCheckpointClient:
         timeout_seconds: float = 5.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        self._tenant_id: Optional[str] = tenant_id.strip() if isinstance(tenant_id, str) and tenant_id.strip() else None
         self._caller_signer = caller_signer
         self._audience = audience.strip()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.timeout_seconds = float(timeout_seconds)
         self._client = http_client
+
+    def bind_tenant(self, tenant_id: str) -> None:
+        """Bind default tenant scope when not explicitly configured at construction."""
+        if self._tenant_id is None and tenant_id.strip():
+            self._tenant_id = tenant_id.strip()
 
     def _signed_get_headers(self, path: str) -> Dict[str, str]:
         if self._caller_signer is None:
@@ -177,11 +185,12 @@ class RemoteCheckpointClient:
                 resp = client.request(method, f"{self.base_url}{path}", json=json_body, headers=headers)
         return resp
 
-    @property
-    def latest(self) -> Optional[CheckpointAnchor]:
+    def latest_for_tenant(self, tenant_id: Optional[str] = None) -> Optional[CheckpointAnchor]:
+        eff_tenant = tenant_id.strip() if isinstance(tenant_id, str) and tenant_id.strip() else self._tenant_id
+        target = f"/checkpoint/latest?tenant={quote(eff_tenant, safe='')}" if eff_tenant else "/checkpoint/latest"
         try:
-            headers = self._signed_get_headers("/checkpoint/latest")
-            resp = self._request("GET", "/checkpoint/latest", headers=headers)
+            headers = self._signed_get_headers(target)
+            resp = self._request("GET", target, headers=headers)
         except Exception as exc:
             raise Rejected(f"Checkpoint verifier unreachable (fail-closed): {exc}") from exc
         if resp.status_code != 200:
@@ -201,6 +210,10 @@ class RemoteCheckpointClient:
             anchored_at_utc=str(raw["anchored_at_utc"]),
             gate_signature_hex=str(raw.get("gate_signature_hex", "")),
         )
+
+    @property
+    def latest(self) -> Optional[CheckpointAnchor]:
+        return self.latest_for_tenant(self._tenant_id)
 
     def submit_checkpoint(
         self,

@@ -181,6 +181,8 @@ def main() -> int:
         estimated_cost_minor=30,
         gate_decision="proceed",
         approved_at=clock().isoformat().replace("+00:00", "Z"),
+        data_class=prop.data_class,
+        expected_external_effect=prop.expected_external_effect,
     ).with_signature(christopher)
 
     token = enforcer.propose_and_mint_lease(prop, approval=app, enforcer_signer=enforcer_kp)

@@ -299,6 +299,8 @@ def test_worked_example_delegated_email_end_to_end_and_before_during_after_autho
         estimated_cost_minor=25,
         gate_decision="proceed",
         approved_at=clock().isoformat().replace("+00:00", "Z"),
+        data_class=proposal.data_class,
+        expected_external_effect=proposal.expected_external_effect,
     ).with_signature(w["christopher"])
 
     token = enforcer.propose_and_mint_lease(proposal, approval=approval, enforcer_signer=w["enforcer_kp"])
@@ -572,6 +574,8 @@ def test_rule04_one_byte_artifact_or_recipient_swap_invalidates_release_approval
         estimated_cost_minor=10,
         gate_decision="proceed",
         approved_at=clock().isoformat().replace("+00:00", "Z"),
+        data_class="business_correspondence",
+        expected_external_effect="Send",
     ).with_signature(w["christopher"])
 
     # 1-byte body change after human signed approval -> refused
@@ -1620,6 +1624,8 @@ def test_council_p0_2_pre_revocation_release_approval_cannot_replay_as_escalatio
         estimated_cost_minor=10,
         gate_decision="proceed",
         approved_at=clock().isoformat().replace("+00:00", "Z"),
+        data_class="business_correspondence",
+        expected_external_effect="Send",
     ).with_signature(w["christopher"])
 
     tok = enforcer.propose_and_mint_lease(p, approval=pre_rev_approval, enforcer_signer=w["enforcer_kp"])
@@ -1663,6 +1669,8 @@ def test_council_p0_2_pre_revocation_release_approval_cannot_replay_as_escalatio
         estimated_cost_minor=10,
         gate_decision="proceed",
         approved_at=clock().isoformat().replace("+00:00", "Z"),
+        data_class="business_correspondence",
+        expected_external_effect="Send",
     ).with_signature(w["christopher"])
     enforcer.record_execution_receipt(rec, escalation_approval=post_rev_approval, ledger_signer=w["enforcer_kp"])
     assert enforcer.audit_book(protected_tools=(mail_sink,))["all_ok"] is True

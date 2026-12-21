@@ -108,6 +108,7 @@ def build_enforcer_asgi() -> FastAPI:
     client = (
         RemoteCheckpointClient(
             checkpoint_url,
+            tenant_id=tenant_id,
             caller_signer=kp,
             audience=f"checkpoint-verifier:{tenant_id}",
         )

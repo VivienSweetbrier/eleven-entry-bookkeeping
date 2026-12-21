@@ -1389,8 +1389,17 @@ class PostgresDelegationMirror:
         self.last_synced_seq_no: int = 0
         self.sync_count: int = 0
 
-    def sync_from_enforcer(self, enforcer: Any) -> Dict[str, Any]:
-        """Atomically mirror all BookV2 and Booked Delegation tables into PostgreSQL 16."""
+    def sync_from_enforcer(
+        self,
+        enforcer: Any,
+        *,
+        before_commit: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        """Atomically mirror all BookV2 and Booked Delegation tables into PostgreSQL 16.
+
+        When `before_commit` is supplied (e.g. external checkpoint anchoring), it executes
+        BEFORE the PostgreSQL transaction commits so any failure rolls back PG cleanly.
+        """
         if enforcer.tenant_id != self.tenant_id:
             raise ValueError(
                 f"Tenant mismatch: mirror tenant {self.tenant_id!r} != enforcer tenant {enforcer.tenant_id!r}"
@@ -1403,6 +1412,8 @@ class PostgresDelegationMirror:
                 _mirror_core_delegation_tables_in_tx(cur, self.tenant_id, snap)
                 _mirror_lifecycle_tables_in_tx(cur, self.tenant_id, snap)
                 _mirror_outcome_tables_in_tx(cur, self.tenant_id, snap)
+            if before_commit is not None:
+                before_commit()
         self.last_synced_seq_no = max(self.last_synced_seq_no, max_seq)
         self.sync_count += 1
         return {

@@ -288,6 +288,8 @@ class ServiceRequestAuthenticator:
     def _resolve_bucket(self, bucket: str, pubkey: str) -> str:
         if bucket == "auto":
             return "admin" if pubkey in self._allowed else "actor"
+        if bucket == "oracle":
+            return f"oracle:{pubkey}"
         return bucket
 
     def verify_headers(

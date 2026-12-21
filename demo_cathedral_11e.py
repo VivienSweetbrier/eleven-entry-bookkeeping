@@ -96,7 +96,7 @@ def main() -> None:
         unit="USD_CENTS",
         allowed_definition_versions=("cathedral-policy.v1",),
         issued_at="2026-12-14T01:00:00Z",
-        expires_at="2026-12-20T23:59:59Z",
+        expires_at="2026-12-31T23:59:59Z",
         purpose_fr="Attenuated worker tool budget",
         allow_forgiveness=False,
         is_software_agent=True,
@@ -120,9 +120,9 @@ def main() -> None:
         policy_definition_version="cathedral-policy.v1",
         proposed_at_utc="2026-12-15T02:00:00Z",
     )
-    dec_draft = ledger.prepare_decision_draft(prop1)
+    dec_draft = ledger.prepare_decision_draft(prop1, server_clock_utc="2026-12-15T02:00:00Z")
     dec_signed = sign_francotrope_draft(dec_draft, agent_kp, gate_kp)
-    dec_res = ledger.commit_signed_decision(prop1, dec_signed)
+    dec_res = ledger.commit_signed_decision(prop1, dec_signed, server_clock_utc="2026-12-15T02:00:00Z")
     print(f"[2] Booked Decision Receipt '{dec_res['entry_id']}' as OWED | chain_hash={dec_res['chain_hash'][:18]}...")
 
     # Anchor checkpoint #1 externally

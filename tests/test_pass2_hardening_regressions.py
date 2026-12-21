@@ -132,6 +132,7 @@ def _mk_mandate(
     accountable_party_id: str = "prin",
     reviewer_id: str = "prin",
     parent_mandate_id: str | None = None,
+    allowed_actions: tuple[str, ...] = ("pay", "send"),
     allowed_tools: tuple[str, ...] = ("t",),
     allowed_data_classes: tuple[str, ...] = ("public", "restricted_pii"),
     budget_cap_minor: int = 1000,
@@ -163,7 +164,7 @@ def _mk_mandate(
         instructions_hash=_sha("inst"),
         instructions_location="vault://inst",
         instructions_disclosure_rule="reviewer",
-        allowed_actions=("pay", "send"),
+        allowed_actions=allowed_actions,
         forbidden_actions=(),
         allowed_tools=allowed_tools,
         allowed_data_classes=allowed_data_classes,
@@ -836,6 +837,7 @@ def test_wp2_accountability_approvals_gate_decisions_and_resumption(tmp_path: Pa
             gate_decision="pause",
             approved_at=_utc_iso(clk()),
             data_class="restricted_pii",
+            expected_external_effect="exfiltrate",
         ).with_signature(kp_p)
         with pytest.raises(AuthorityViolationError, match="pause"):
             enf.propose_and_mint_lease(prop, approval=app_pause, enforcer_signer=kp_e)
@@ -1411,4 +1413,697 @@ def test_wp5_persistent_nonces_buckets_auth_split_audit_and_deadlock(tmp_path: P
     finally:
         tool.close()
         enf.close()
+        verifier.close()
+
+
+# ---------------------------------------------------------------------------
+# Pass 3 Regressions: Core P2-1..P2-8B + Runtime BYPASS-1/2/3 + Infra Hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_pass3_core_p2_1_to_p2_8_regressions(tmp_path: Path):
+    # P2-1: +500ms forward tick succeeds cleanly AND -999.999ms rollback is blocked by SQLite trigger
+    clk = _FakeClock(datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc))
+    kp_e = PartyKeypair.generate("enf")
+    kp_a = PartyKeypair.generate("alice")
+    kp_b = PartyKeypair.generate("bob")
+    kp_c = PartyKeypair.generate("carol")
+    kp_cust = PartyKeypair.generate("cust")
+    kp_t = PartyKeypair.generate("tool-1")
+
+    enf = BookedDelegationEnforcer("enf", kp_e.public_key_hex, db_path=tmp_path / "p3_core.db", clock=clk)
+    tool = CapabilityProtectedTool("t", kp_t, kp_e.public_key_hex, clock=clk)
+    try:
+        for kp, kind in ((kp_a, "human"), (kp_b, "human"), (kp_c, "human"), (kp_cust, "custodian")):
+            enf.register_party_public(kp, kind)
+        enf.register_party_public(kp_t, "tool", bound_tool_name="t")
+
+        m0 = _mk_mandate(
+            "m-p3-0",
+            principal_id="alice",
+            delegator_id="alice",
+            delegate_id="bob",
+            delegate_type="human",
+            custodian_id="cust",
+            accountable_party_id="alice",
+            reviewer_id="carol",
+            allow_subdelegation=True,
+            max_subdelegation_depth=2,
+            review_gates=("wire",),
+            allowed_actions=("wire", "rpc"),
+            allowed_data_classes=("public", "financial_wire"),
+            signers=(kp_a,),
+        )
+        enf.issue_mandate(m0, ledger_signer=kp_e)
+        # +500ms forward tick MUST NOT trigger bd_meta_guard_update!
+        clk.advance(milliseconds=500)
+        enf.activate_mandate(
+            ActivationReceipt(
+                mandate_id="m-p3-0",
+                delegate_id="bob",
+                delegate_type="human",
+                acceptance_mode="human_signed_acceptance",
+                model_id=None,
+                model_version=None,
+                configuration_hash=None,
+                bound_tools=("t",),
+                credential_set_hash=_sha("cred"),
+                enforcer_id="enf",
+                activated_at=_utc_iso(clk()),
+                signer_id="bob",
+            ).with_signature(kp_b),
+            ledger_signer=kp_e,
+        )
+        # Direct SQL rollback (-500ms or malformed without .ffffff) MUST be blocked by trigger!
+        with pytest.raises(sqlite3.IntegrityError):
+            enf.book._conn.execute(
+                "UPDATE bd_meta SET meta_val='2026-12-21T10:00:00Z' WHERE meta_key='last_server_ts'"
+            )
+
+        # P2-3: 2-hop circular delegation (Alice -> Bob -> Alice) refused!
+        m_circ = _mk_mandate(
+            "m-p3-circ",
+            parent_mandate_id="m-p3-0",
+            principal_id="alice",
+            delegator_id="bob",
+            delegate_id="alice",
+            delegate_type="human",
+            custodian_id="cust",
+            accountable_party_id="alice",
+            reviewer_id="carol",
+            allow_subdelegation=False,
+            max_subdelegation_depth=0,
+            review_gates=("wire",),
+            allowed_actions=("wire", "rpc"),
+            allowed_data_classes=("public", "financial_wire"),
+            signers=(kp_b, kp_a),
+        )
+        with pytest.raises(AuthorityViolationError, match="circular|Circular|Principal"):
+            enf.issue_mandate(m_circ, ledger_signer=kp_e)
+
+        # P2-5: Non-keyword data_class='financial_wire' and expected_external_effect MUST be bound in ReleaseApproval
+        p_wire_b = b'{"amount":10,"to":"bob"}'
+        a_wire_b = b'{"amount":10,"to":"bob"}'
+        prop_wire = ActionProposal(
+            action_id="a-p3-wire",
+            mandate_id="m-p3-0",
+            actor_id="bob",
+            proposed_action="wire",
+            tool_name="t",
+            data_class="financial_wire",
+            counterparty="bob",
+            jurisdiction="CA-MB",
+            parameters_hash=hashlib.sha256(p_wire_b).hexdigest(),
+            artifact_hash=hashlib.sha256(a_wire_b).hexdigest(),
+            expected_external_effect="wire $1M offshore",
+            estimated_cost_minor=10,
+            runtime_model_id="n/a",
+            runtime_model_version="n/a",
+            runtime_configuration_hash=_sha("cfg"),
+            runtime_credential_set_hash=_sha("cred"),
+        )
+        app_unbound = ReleaseApproval(
+            action_id="a-p3-wire",
+            mandate_id="m-p3-0",
+            reviewer_id="carol",
+            proposed_action="wire",
+            tool_name="t",
+            counterparty="bob",
+            parameters_hash=prop_wire.parameters_hash,
+            artifact_hash=prop_wire.artifact_hash,
+            estimated_cost_minor=10,
+            gate_decision="proceed",
+            approved_at=_utc_iso(clk()),
+        ).with_signature(kp_c)
+        with pytest.raises(AuthorityViolationError, match="data_class"):
+            enf.propose_and_mint_lease(prop_wire, approval=app_unbound, enforcer_signer=kp_e)
+
+        app_bound = ReleaseApproval(
+            action_id="a-p3-wire",
+            mandate_id="m-p3-0",
+            reviewer_id="carol",
+            proposed_action="wire",
+            tool_name="t",
+            counterparty="bob",
+            parameters_hash=prop_wire.parameters_hash,
+            artifact_hash=prop_wire.artifact_hash,
+            estimated_cost_minor=10,
+            gate_decision="proceed",
+            approved_at=_utc_iso(clk()),
+            data_class="financial_wire",
+            expected_external_effect="wire $1M offshore",
+        ).with_signature(kp_c)
+        tok1 = enf.propose_and_mint_lease(prop_wire, approval=app_bound, enforcer_signer=kp_e, parameters_bytes=p_wire_b)
+        assert tok1.root_mandate_id == "m-p3-0"
+        rec1 = tool.invoke(tok1, a_wire_b, parameters_bytes=p_wire_b, actual_cost_minor=10)
+        enf.record_execution_receipt(rec1, ledger_signer=kp_e)
+        enf.record_review(
+            ReviewRecord(
+                review_id="rev-flag",
+                action_id="a-p3-wire",
+                mandate_id="m-p3-0",
+                reviewer_id="carol",
+                outcome="unable_to_verify",
+                inspection_performed=False,
+                inspection_evidence_hash=None,
+                notes="flagged",
+                reviewed_at=_utc_iso(clk()),
+            ).with_signature(kp_c),
+            ledger_signer=kp_e,
+        )
+
+        # P2-2 & P2-2B: SQLite trigger blocks status downgrade AND approval_json swap; audit_book catches both too!
+        with pytest.raises(sqlite3.IntegrityError):
+            enf.book._conn.execute("UPDATE bd_actions SET status='LEASED' WHERE action_id='a-p3-wire'")
+        with pytest.raises(sqlite3.IntegrityError):
+            enf.book._conn.execute("UPDATE bd_actions SET approval_json='{\"forged\":true}' WHERE action_id='a-p3-wire'")
+
+        # P2-4: Cross-lineage JSON duplicate AND empty-artifact RPC JSON duplicate BOTH blocked!
+        kp_d = PartyKeypair.generate("dave")
+        enf.register_party_public(kp_d, "llm")
+        m_sub = _mk_mandate(
+            "m-p3-sub",
+            parent_mandate_id="m-p3-0",
+            principal_id="alice",
+            delegator_id="bob",
+            delegate_id="dave",
+            delegate_type="llm",
+            custodian_id="cust",
+            accountable_party_id="alice",
+            reviewer_id="carol",
+            allow_subdelegation=False,
+            max_subdelegation_depth=0,
+            review_gates=("wire",),
+            allowed_actions=("wire", "rpc"),
+            allowed_data_classes=("public", "financial_wire"),
+            signers=(kp_b, kp_a),
+        )
+        enf.issue_mandate(m_sub, ledger_signer=kp_e)
+        enf.activate_mandate(
+            ActivationReceipt(
+                mandate_id="m-p3-sub",
+                delegate_id="dave",
+                delegate_type="llm",
+                acceptance_mode="runtime_binding_non_consent",
+                model_id="m-1",
+                model_version="1.0",
+                configuration_hash=_sha("cfg"),
+                bound_tools=("t",),
+                credential_set_hash=_sha("cred"),
+                enforcer_id="enf",
+                activated_at=_utc_iso(clk()),
+                signer_id="enf",
+            ).with_signature(kp_e),
+            ledger_signer=kp_e,
+        )
+        a_wire_alt = b'{ "to": "bob", "amount": 10.0 }'
+        p_sub = ActionProposal(
+            action_id="a-p3-sub-dup",
+            mandate_id="m-p3-sub",
+            actor_id="dave",
+            proposed_action="wire",
+            tool_name="t",
+            data_class="public",
+            counterparty="bob",
+            jurisdiction="CA-MB",
+            parameters_hash=_sha("p-sub"),
+            artifact_hash=hashlib.sha256(a_wire_alt).hexdigest(),
+            expected_external_effect="dup wire",
+            estimated_cost_minor=10,
+            runtime_model_id="m-1",
+            runtime_model_version="1.0",
+            runtime_configuration_hash=_sha("cfg"),
+            runtime_credential_set_hash=_sha("cred"),
+        )
+        app_sub = ReleaseApproval(
+            action_id="a-p3-sub-dup",
+            mandate_id="m-p3-sub",
+            reviewer_id="carol",
+            proposed_action="wire",
+            tool_name="t",
+            counterparty="bob",
+            parameters_hash=p_sub.parameters_hash,
+            artifact_hash=p_sub.artifact_hash,
+            estimated_cost_minor=10,
+            gate_decision="proceed",
+            approved_at=_utc_iso(clk()),
+            data_class="public",
+            expected_external_effect="dup wire",
+        ).with_signature(kp_c)
+        tok_sub = enf.propose_and_mint_lease(p_sub, approval=app_sub, enforcer_signer=kp_e)
+        assert tok_sub.root_mandate_id == "m-p3-0"
+        with pytest.raises(DuplicateActionError, match="lineage"):
+            tool.invoke(tok_sub, a_wire_alt, parameters_bytes=b"p-sub", actual_cost_minor=10)
+
+        # Empty-artifact RPC canonical JSON dedup on tool
+        rpc_p1 = b'{"to":"bob","amt":10}'
+        rpc_p2 = b'{ "amt" : 10.0 , "to" : "bob" }'
+        empty_h = hashlib.sha256(b"").hexdigest()
+        tok_r1 = enf.propose_and_mint_lease(
+            ActionProposal(
+                action_id="a-rpc-1",
+                mandate_id="m-p3-0",
+                actor_id="bob",
+                proposed_action="rpc",
+                tool_name="t",
+                data_class="public",
+                counterparty="bob",
+                jurisdiction="CA-MB",
+                parameters_hash=hashlib.sha256(rpc_p1).hexdigest(),
+                artifact_hash=empty_h,
+                expected_external_effect="rpc1",
+                estimated_cost_minor=5,
+                runtime_model_id="n/a",
+                runtime_model_version="n/a",
+                runtime_configuration_hash=_sha("cfg"),
+                runtime_credential_set_hash=_sha("cred"),
+            ),
+            enforcer_signer=kp_e,
+            parameters_bytes=rpc_p1,
+        )
+        tool.invoke(tok_r1, b"", parameters_bytes=rpc_p1, actual_cost_minor=5)
+        # P3_2: Empty-artifact RPC cost bump (estimated_cost_minor 5 -> 6) MUST NOT bypass Rule 8 on Enforcer or Tool
+        with pytest.raises(DuplicateActionError):
+            enf.propose_and_mint_lease(
+                ActionProposal(
+                    action_id="a-rpc-cost-salt",
+                    mandate_id="m-p3-0",
+                    actor_id="bob",
+                    proposed_action="rpc",
+                    tool_name="t",
+                    data_class="public",
+                    counterparty="bob",
+                    jurisdiction="CA-MB",
+                    parameters_hash=hashlib.sha256(rpc_p1).hexdigest(),
+                    artifact_hash=empty_h,
+                    expected_external_effect="rpc cost bump",
+                    estimated_cost_minor=6,
+                    runtime_model_id="n/a",
+                    runtime_model_version="n/a",
+                    runtime_configuration_hash=_sha("cfg"),
+                    runtime_credential_set_hash=_sha("cred"),
+                ),
+                enforcer_signer=kp_e,
+                parameters_bytes=rpc_p1,
+            )
+        tok_r2 = enf.propose_and_mint_lease(
+            ActionProposal(
+                action_id="a-rpc-2",
+                mandate_id="m-p3-0",
+                actor_id="bob",
+                proposed_action="rpc",
+                tool_name="t",
+                data_class="public",
+                counterparty="bob",
+                jurisdiction="CA-MB",
+                parameters_hash=hashlib.sha256(rpc_p2).hexdigest(),
+                artifact_hash=empty_h,
+                expected_external_effect="rpc2",
+                estimated_cost_minor=6,
+                runtime_model_id="n/a",
+                runtime_model_version="n/a",
+                runtime_configuration_hash=_sha("cfg"),
+                runtime_credential_set_hash=_sha("cred"),
+            ),
+            enforcer_signer=kp_e,
+        )
+        with pytest.raises(DuplicateActionError, match="lineage"):
+            tool.invoke(tok_r2, b"", parameters_bytes=rpc_p2, actual_cost_minor=5)
+
+        # P3_3: Identical non-empty payload to distinct counterparties succeeds cleanly on BOTH Enforcer and Tool
+        m_cp = replace(
+            _mk_mandate(
+                "m-p3-cp",
+                principal_id="alice",
+                delegator_id="alice",
+                delegate_id="bob",
+                delegate_type="human",
+                custodian_id="cust",
+                accountable_party_id="alice",
+                reviewer_id="carol",
+                allowed_actions=("memo",),
+                allowed_data_classes=("public",),
+            ),
+            allowed_counterparties=("alice", "bob"),
+        ).with_signature(kp_a)
+        enf.issue_mandate(m_cp, ledger_signer=kp_e)
+        enf.activate_mandate(
+            ActivationReceipt(
+                mandate_id="m-p3-cp", delegate_id="bob", delegate_type="human", acceptance_mode="human_signed_acceptance",
+                model_id=None, model_version=None, configuration_hash=None, bound_tools=("t",),
+                credential_set_hash=_sha("cred"), enforcer_id="enf", activated_at=_utc_iso(clk()), signer_id="bob",
+            ).with_signature(kp_b),
+            ledger_signer=kp_e,
+        )
+        memo_b = b"Q4-public-memo"
+        memo_p = b'{"ok":true}'
+        for cp_name in ("alice", "bob"):
+            t_memo = enf.propose_and_mint_lease(
+                ActionProposal(
+                    action_id=f"a-memo-{cp_name}", mandate_id="m-p3-cp", actor_id="bob", proposed_action="memo",
+                    tool_name="t", data_class="public", counterparty=cp_name, jurisdiction="CA-MB",
+                    parameters_hash=hashlib.sha256(memo_p).hexdigest(), artifact_hash=hashlib.sha256(memo_b).hexdigest(),
+                    expected_external_effect=f"memo {cp_name}", estimated_cost_minor=1,
+                    runtime_model_id="n/a", runtime_model_version="n/a",
+                    runtime_configuration_hash=_sha("cfg"), runtime_credential_set_hash=_sha("cred"),
+                ),
+                enforcer_signer=kp_e,
+                parameters_bytes=memo_p,
+                artifact_bytes=memo_b,
+            )
+            r_memo = tool.invoke(t_memo, memo_b, parameters_bytes=memo_p, actual_cost_minor=1)
+            assert r_memo.counterparty == cp_name
+
+        # P2-7: Bidirectional policy attestation audit catches ungated tool running gated lease
+        if shutil.which("node") is not None:
+            gate = CompiledWasmPolicyGate.load_default_queue_gate()
+            enf_g = BookedDelegationEnforcer("enf", kp_e.public_key_hex, db_path=tmp_path / "p3_g.db", clock=clk, policy_gate=gate)
+            tool_ug = CapabilityProtectedTool("t", kp_t, kp_e.public_key_hex, clock=clk, policy_gate=None)
+            try:
+                for kp, kind in ((kp_a, "human"), (kp_d, "llm"), (kp_cust, "custodian")):
+                    enf_g.register_party_public(kp, kind)
+                enf_g.register_party_public(kp_t, "tool", bound_tool_name="t")
+                mg = _mk_mandate("m-g", principal_id="alice", delegator_id="alice", delegate_id="dave", custodian_id="cust", accountable_party_id="alice", reviewer_id="alice", signers=(kp_a,))
+                enf_g.issue_mandate(mg, ledger_signer=kp_e)
+                enf_g.activate_mandate(
+                    ActivationReceipt(
+                        mandate_id="m-g", delegate_id="dave", delegate_type="llm", acceptance_mode="runtime_binding_non_consent",
+                        model_id="m-1", model_version="1.0", configuration_hash=_sha("cfg"), bound_tools=("t",),
+                        credential_set_hash=_sha("cred"), enforcer_id="enf", activated_at=_utc_iso(clk()), signer_id="enf",
+                    ).with_signature(kp_e),
+                    ledger_signer=kp_e,
+                )
+                sp = b'{"p95_rho":0.45,"std_rho":0.05}'
+                sa = b"gated-art"
+                tg = enf_g.propose_and_mint_lease(
+                    ActionProposal(
+                        action_id="a-g1", mandate_id="m-g", actor_id="dave", proposed_action="pay", tool_name="t",
+                        data_class="public", counterparty="bob", jurisdiction="CA-MB",
+                        parameters_hash=hashlib.sha256(sp).hexdigest(), artifact_hash=hashlib.sha256(sa).hexdigest(),
+                        expected_external_effect="g", estimated_cost_minor=10,
+                        runtime_model_id="m-1", runtime_model_version="1.0",
+                        runtime_configuration_hash=_sha("cfg"), runtime_credential_set_hash=_sha("cred"),
+                    ),
+                    enforcer_signer=kp_e,
+                    parameters_bytes=sp,
+                )
+                rg = tool_ug.invoke(tg, sa, parameters_bytes=sp, actual_cost_minor=10)
+                enf_g.record_execution_receipt(rg, ledger_signer=kp_e)
+                aud_g = enf_g.audit_book([tool_ug])
+                assert aud_g["off_the_books_clean"] is False
+                assert any("Missing tool-side policy attestation" in e for e in aud_g["policy_attestation_errors"])
+            finally:
+                tool_ug.close()
+                enf_g.close()
+    finally:
+        tool.close()
+        enf.close()
+
+    # P2-6: Cathedral default constructor refuses expired mandate backdating
+    kp_gate = PartyKeypair.generate("gate")
+    kp_pr = PartyKeypair.generate("prin")
+    kp_ag = PartyKeypair.generate("agent")
+    cath = CathedralElevenEntryLedger(kp_gate.party_id, kp_gate.public_key_hex, db_path=tmp_path / "p3_cath.db")
+    try:
+        cath.book.register_party(kp_pr.party_id, kp_pr.public_key_hex)
+        cath.book.register_party(kp_ag.party_id, kp_ag.public_key_hex)
+        cath.book.register_account("acct.pr", kp_pr.party_id)
+        cath.book.register_definition("pol-v1", {"wire": "wire"})
+        m_old = DelegationMandate(
+            mandate_id="m-expired-2025",
+            mandant_party_id=kp_pr.party_id,
+            mandataire_party_id=kp_ag.party_id,
+            allowed_accounts=("acct.pr",),
+            max_amount_minor=1000,
+            unit="USD_CENTS",
+            allowed_definition_versions=("pol-v1",),
+            issued_at="2025-01-01T00:00:00Z",
+            expires_at="2025-12-31T23:59:59Z",
+            purpose_fr="Expired",
+            allow_forgiveness=False,
+        ).with_mandant_signature(kp_pr)
+        cath.book.register_mandate(m_old)
+        prop_old = ActionOpProposal(
+            action_id="a-old", nonce="n-old-1", tool_name="wire",
+            principal_party_id=kp_pr.party_id, principal_account_id="acct.pr",
+            proposer_party_id=kp_ag.party_id, delegation_mandate_ids=("m-expired-2025",),
+            budget_minor=50, unit="USD_CENTS", reason="backdated zombie",
+            policy_definition_version="pol-v1", proposed_at_utc="2025-06-01T00:00:00Z",
+        )
+        with pytest.raises(Rejected, match="expired/future mandate"):
+            cath.prepare_decision_draft(prop_old)
+        # P3_1: Future-effective mandate (2027) pre-spending refused under default constructor
+        m_fut = DelegationMandate(
+            mandate_id="m-future-2027",
+            mandant_party_id=kp_pr.party_id,
+            mandataire_party_id=kp_ag.party_id,
+            allowed_accounts=("acct.pr",),
+            max_amount_minor=1000,
+            unit="USD_CENTS",
+            allowed_definition_versions=("pol-v1",),
+            issued_at="2027-06-01T00:00:00Z",
+            expires_at="2027-12-31T23:59:59Z",
+            purpose_fr="Future",
+            allow_forgiveness=False,
+        ).with_mandant_signature(kp_pr)
+        cath.book.register_mandate(m_fut)
+        prop_fut = ActionOpProposal(
+            action_id="a-fut", nonce="n-fut-1", tool_name="wire",
+            principal_party_id=kp_pr.party_id, principal_account_id="acct.pr",
+            proposer_party_id=kp_ag.party_id, delegation_mandate_ids=("m-future-2027",),
+            budget_minor=50, unit="USD_CENTS", reason="pre-spend future",
+            policy_definition_version="pol-v1", proposed_at_utc="2027-07-01T00:00:00Z",
+        )
+        with pytest.raises(Rejected, match="expired/future mandate"):
+            cath.prepare_decision_draft(prop_fut)
+    finally:
+        cath.book.close()
+
+    # P2-8B: NF-11 entry_francotrope_meta append-only triggers + cumulative cap replay verification
+    fb = FrancotropeBook(db_path=tmp_path / "p3_nf11.db", tenant_id="t-p3-nf11")
+    try:
+        fb.register_party(kp_pr.party_id, kp_pr.public_key_hex)
+        fb.register_party(kp_ag.party_id, kp_ag.public_key_hex)
+        fb.register_account("a1", kp_pr.party_id)
+        fb.register_account("a2", kp_ag.party_id)
+        fb.register_definition("d1", {"x": "y"})
+        m_cap = DelegationMandate(
+            mandate_id="m-nf-cap", mandant_party_id=kp_pr.party_id, mandataire_party_id=kp_ag.party_id,
+            allowed_accounts=("a1",), max_amount_minor=100, unit="CAD_CENTS",
+            allowed_definition_versions=("d1",), issued_at="2026-01-01T00:00:00Z",
+            expires_at="2027-01-01T00:00:00Z", purpose_fr="Cap 100", allow_forgiveness=False,
+        ).with_mandant_signature(kp_pr)
+        fb.register_mandate(m_cap)
+        e_nf = EntryV2(
+            entry_id="nf-1", debit_account="a1", credit_account="a2", amount_minor=60, unit="CAD_CENTS",
+            posted_at="2026-06-01T00:00:00Z", provenance="GENESIS", author=kp_ag.party_id,
+            reason="first 60", consent=(kp_pr.party_id, kp_ag.party_id), definition_version="d1",
+            momentum_minor=None, forgiveness="settled",
+        ).with_signature(kp_ag)
+        fb.post_francotrope(
+            FrancotropeEntry(
+                entry=e_nf,
+                delegation_chains=((kp_pr.party_id, ("m-nf-cap",)),),
+                crosswalk_code="creance_client_export",
+                jurisdiction_debit="CA-QC",
+                jurisdiction_credit="CA-QC",
+            )
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            fb._conn.execute("UPDATE entry_francotrope_meta SET delegation_chains_json='{}' WHERE entry_id='nf-1'")
+        with pytest.raises(sqlite3.IntegrityError):
+            fb._conn.execute("DELETE FROM entry_francotrope_meta WHERE entry_id='nf-1'")
+        assert fb.verify_francotrope_book().ok is True
+    finally:
+        fb.close()
+
+    # P2-8: PostQuantumBook.verify_pq_book catches seq=1 prev_pq_seal, crypto_suite, pq_sigs_sha256, and binding Ed25519 swap
+    pqb = PostQuantumBook(db_path=tmp_path / "p3_pq.db", tenant_id="t-p3-pq")
+    try:
+        h1 = HybridPartyKeypair.generate("hp1")
+        h2 = HybridPartyKeypair.generate("hp2")
+        h_evil = HybridPartyKeypair.generate("hp1")
+        pqb.register_hybrid_party_public(h1)
+        pqb.register_hybrid_party_public(h2)
+        pqb.register_account("pq1", "hp1")
+        pqb.register_account("pq2", "hp2")
+        pqb.register_definition("pq-v1", {"crypto_suite": SUITE_HYBRID_PQ_V1})
+        pe = EntryV2(
+            entry_id="pq-e1", debit_account="pq1", credit_account="pq2", amount_minor=50, unit="CAD_CENTS",
+            posted_at="2026-06-01T00:00:00Z", provenance="GENESIS", author="hp1", reason="pq",
+            consent=("hp1", "hp2"), definition_version="pq-v1", momentum_minor=None, forgiveness="settled",
+        )
+        pq_pe = PostQuantumEntry(entry=pe).with_hybrid_signature(h1).with_hybrid_signature(h2)
+        pqb.post(pq_pe)
+        assert pqb.verify_pq_book().ok is True
+        for tr in pqb._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name IN ('pq_entry_seals', 'pq_party_bindings')"
+        ).fetchall():
+            pqb._conn.execute(f"DROP TRIGGER {tr['name']}")
+        pqb._conn.execute(
+            "UPDATE pq_entry_seals SET prev_pq_seal_hash=?, crypto_suite='downgraded', pq_sigs_sha256='0000' WHERE seq_no=1",
+            ("f" * 64,),
+        )
+        evil_b = h_evil.create_key_binding()
+        pqb._conn.execute(
+            "UPDATE pq_party_bindings SET ed25519_public_key_hex=?, slh_dsa_public_key_hex=?, ed25519_sig_hex=?, slh_dsa_sig_hex=? WHERE party_id='hp1'",
+            (evil_b.ed25519_public_key_hex, evil_b.slh_dsa_public_key_hex, evil_b.ed25519_sig_hex, evil_b.slh_dsa_sig_hex),
+        )
+        pq_rep = pqb.verify_pq_book()
+        assert pq_rep.ok is False
+        joined = " | ".join(pq_rep.errors)
+        assert "Ed25519 key mismatch vs parties registry" in joined
+        assert "disagrees with Axis-9 suite" in joined
+        assert "pq_sigs_sha256 column mismatch" in joined
+        assert "broken prev_pq_seal_hash chain" in joined
+    finally:
+        pqb.close()
+
+
+def test_pass3_runtime_bypass1_2_3_and_infra_regressions(tmp_path: Path):
+    # Static checks: init.sql guards last_server_ts, compose wires TOOL_PUBLIC_KEY_HEX, demo import side-effect free
+    init_sql = (_BOOK_DIR / "infra" / "postgres" / "init.sql").read_text(encoding="utf-8")
+    assert "IN ('last_server_ts', 'last_server_clock_utc')" in init_sql
+    for cname in ("docker-compose.yml", "docker-compose.stack.yml"):
+        ctext = (_BOOK_DIR / "infra" / cname).read_text(encoding="utf-8")
+        assert "STORAGE_VASS_URL" not in ctext
+        assert "CHECKPOINT_DATABASE_URL" not in ctext
+        assert "TOOL_DATABASE_URL" not in ctext
+        assert ctext.count("TOOL_PUBLIC_KEY_HEX:") >= 2
+    demo_src = (_BOOK_DIR / "demo.py").read_text(encoding="utf-8")
+    assert 'if __name__ == "__main__":' in demo_src
+
+    fastapi = pytest.importorskip("fastapi")
+    _ = fastapi
+    from fastapi import HTTPException
+    from fastapi.testclient import TestClient
+
+    from infra.pg_backend import PostgresDelegationMirror
+    from infra.services.checkpoint_service import RemoteCheckpointClient, create_checkpoint_app
+    from infra.services.enforcer_service import create_enforcer_app
+    from infra.services.request_auth import ServiceRequestAuthenticator, sign_http_request
+
+    clk = _FakeClock(datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc))
+    kp_enf = PartyKeypair.generate("enf.p3")
+    kp_prin = PartyKeypair.generate("prin.p3")
+    kp_cust = PartyKeypair.generate("cust.p3")
+    kp_llm = PartyKeypair.generate("llm.p3")
+    kp_t1 = PartyKeypair.generate("tool.one")
+    kp_t2 = PartyKeypair.generate("tool.two")
+
+    # P2: Per-caller oracle sub-bucketing isolates tool.one exhaustion from tool.two
+    auth = ServiceRequestAuthenticator(
+        (kp_enf.public_key_hex,), clock=clk, expected_audience="svc:t", max_nonce_entries=2
+    )
+    for idx in (1, 2):
+        h1 = sign_http_request("GET", "/mandates/m/revoked", b"", signer=kp_t1, timestamp_utc=_utc_iso(clk()), nonce=f"tool1-nonce-{idx}", audience="svc:t")
+        auth.verify_headers(method="GET", path="/mandates/m/revoked", body_bytes=b"", headers=h1, extra_allowed_keys=(kp_t1.public_key_hex, kp_t2.public_key_hex), bucket="oracle")
+    h1_3 = sign_http_request("GET", "/mandates/m/revoked", b"", signer=kp_t1, timestamp_utc=_utc_iso(clk()), nonce="tool1-nonce-3", audience="svc:t")
+    with pytest.raises(HTTPException) as exc_o:
+        auth.verify_headers(method="GET", path="/mandates/m/revoked", body_bytes=b"", headers=h1_3, extra_allowed_keys=(kp_t1.public_key_hex, kp_t2.public_key_hex), bucket="oracle")
+    assert exc_o.value.status_code == 429
+    h2_1 = sign_http_request("GET", "/mandates/m/revoked", b"", signer=kp_t2, timestamp_utc=_utc_iso(clk()), nonce="tool2-nonce-1", audience="svc:t")
+    assert auth.verify_headers(method="GET", path="/mandates/m/revoked", body_bytes=b"", headers=h2_1, extra_allowed_keys=(kp_t1.public_key_hex, kp_t2.public_key_hex), bucket="oracle") == kp_t2.public_key_hex
+
+    # BYPASS-3: Multi-tenant RemoteCheckpointClient isolates tenant-alpha vs tenant-beta
+    verifier = ExternalCheckpointVerifier(
+        hashlib.sha256(bytes.fromhex(kp_enf.public_key_hex)).hexdigest(),
+        pinned_gate_public_key_hex=kp_enf.public_key_hex,
+    )
+    cp_http = TestClient(create_checkpoint_app(verifier, clock=clk))
+    cp_a = RemoteCheckpointClient("http://cp", caller_signer=kp_enf, clock=clk, http_client=cp_http)
+    cp_b = RemoteCheckpointClient("http://cp", caller_signer=kp_enf, clock=clk, http_client=cp_http)
+    enf_a = BookedDelegationEnforcer(kp_enf.party_id, kp_enf.public_key_hex, db_path=tmp_path / "ta.db", tenant_id="tenant-alpha", clock=clk, checkpoint_verifier=cp_a)
+    enf_b = BookedDelegationEnforcer(kp_enf.party_id, kp_enf.public_key_hex, db_path=tmp_path / "tb.db", tenant_id="tenant-beta", clock=clk, checkpoint_verifier=cp_b)
+    try:
+        for e in (enf_a, enf_b):
+            for kp, kind in ((kp_prin, "human"), (kp_cust, "custodian"), (kp_llm, "llm")):
+                e.register_party_public(kp, kind)
+        ma = _mk_mandate("m-ta", principal_id=kp_prin.party_id, delegator_id=kp_prin.party_id, delegate_id=kp_llm.party_id, custodian_id=kp_cust.party_id, accountable_party_id=kp_prin.party_id, reviewer_id=kp_prin.party_id, signers=(kp_prin,))
+        enf_a.issue_mandate(ma, ledger_signer=kp_enf)
+        assert cp_b.latest is None
+        assert enf_b.audit_book()["checkpoint_ok"] is True
+        mb = _mk_mandate("m-tb", principal_id=kp_prin.party_id, delegator_id=kp_prin.party_id, delegate_id=kp_llm.party_id, custodian_id=kp_cust.party_id, accountable_party_id=kp_prin.party_id, reviewer_id=kp_prin.party_id, signers=(kp_prin,))
+        enf_b.issue_mandate(mb, ledger_signer=kp_enf)
+        assert cp_b.latest is not None and cp_b.latest.tenant_id == "tenant-beta" and cp_b.latest.seq_no == 1
+    finally:
+        enf_a.close()
+        enf_b.close()
+
+    # BYPASS-1 (fake-parent LLM squatting -> 403) + BYPASS-2 (transactional PG rollback on checkpoint drop -> NO brick!)
+    class _DropOnceCP:
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+            self.fail_next = False
+
+        @property
+        def latest(self) -> Any:
+            return self.inner.latest
+
+        def latest_for_tenant(self, tid: str) -> Any:
+            return self.inner.latest_for_tenant(tid)
+
+        def submit_checkpoint(self, anchor: Any, *, entry_chain_proof: Any = None) -> Any:
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("checkpoint dropped inside PG tx")
+            return self.inner.submit_checkpoint(anchor, entry_chain_proof=entry_chain_proof)
+
+    class _TxPgMirror(PostgresDelegationMirror):
+        def __init__(self) -> None:
+            self.committed: List[str] = []
+            self.rolled_back: int = 0
+            self.last_synced_seq_no = 0
+            self.sync_count = 0
+            self.tenant_id = "booked-delegation-v1"
+
+        def sync_from_enforcer(self, enforcer: Any, *, before_commit: Any = None) -> Dict[str, Any]:
+            mids = [r["mandate_id"] for r in enforcer.book._conn.execute("SELECT mandate_id FROM bd_mandates").fetchall()]
+            try:
+                if before_commit is not None:
+                    before_commit()
+            except Exception:
+                self.rolled_back += 1
+                raise
+            self.committed = mids
+            self.sync_count += 1
+            return {"synced": True, "sync_count": self.sync_count}
+
+    cp_flaky = _DropOnceCP(RemoteCheckpointClient("http://cp", tenant_id="booked-delegation-v1", caller_signer=kp_enf, clock=clk, http_client=cp_http))
+    enf_m = BookedDelegationEnforcer(kp_enf.party_id, kp_enf.public_key_hex, db_path=tmp_path / "tm.db", clock=clk, checkpoint_verifier=cp_flaky)
+    tx_pg = _TxPgMirror()
+    enf_app = create_enforcer_app(enf_m, ledger_signer=kp_enf, pg_mirror=tx_pg, fail_closed_mirror=True)
+    tc = TestClient(enf_app)
+    aud = f"{enf_m.enforcer_id}:{enf_m.tenant_id}"
+    try:
+        for kp, kind in ((kp_prin, "human"), (kp_cust, "custodian"), (kp_llm, "llm")):
+            enf_m.register_party_public(kp, kind)
+
+        # BYPASS-1: LLM with nonexistent parent_mandate_id MUST get 403!
+        m_fake_sub = _mk_mandate(
+            "m-sq-fake-parent",
+            parent_mandate_id="nonexistent-parent-999",
+            principal_id=kp_prin.party_id,
+            delegator_id=kp_llm.party_id,
+            delegate_id="llm.decoy",
+            delegate_type="llm",
+            custodian_id=kp_cust.party_id,
+            accountable_party_id=kp_prin.party_id,
+            reviewer_id=kp_prin.party_id,
+        )
+        sq_body = _canonical_json_dumps({"mandate": m_fake_sub.payload_dict() | {"signatures": {}}}).encode("utf-8")
+        h_sq = sign_http_request("POST", "/mandates/propose", sq_body, signer=kp_llm, timestamp_utc=_utc_iso(clk()), audience=aud)
+        h_sq["Content-Type"] = "application/json"
+        assert tc.post("/mandates/propose", content=sq_body, headers=h_sq).status_code == 403
+
+        # BYPASS-2: Checkpoint drop inside PG tx rolls back PG + restores SQLite; subsequent issue succeeds!
+        cp_flaky.fail_next = True
+        m_b1 = _mk_mandate("m-b1", principal_id=kp_prin.party_id, delegator_id=kp_prin.party_id, delegate_id=kp_llm.party_id, custodian_id=kp_cust.party_id, accountable_party_id=kp_prin.party_id, reviewer_id=kp_prin.party_id, signers=(kp_prin,))
+        assert tc.post("/mandates/issue", json={"mandate": m_b1.payload_dict() | {"signatures": m_b1.signatures_dict()}}).status_code == 503
+        assert tx_pg.rolled_back == 1 and tx_pg.committed == []
+        m_b2 = _mk_mandate("m-b2", principal_id=kp_prin.party_id, delegator_id=kp_prin.party_id, delegate_id=kp_llm.party_id, custodian_id=kp_cust.party_id, accountable_party_id=kp_prin.party_id, reviewer_id=kp_prin.party_id, signers=(kp_prin,))
+        assert tc.post("/mandates/issue", json={"mandate": m_b2.payload_dict() | {"signatures": m_b2.signatures_dict()}}).status_code == 200
+        assert tx_pg.committed == ["m-b2"]
+    finally:
+        enf_m.close()
         verifier.close()

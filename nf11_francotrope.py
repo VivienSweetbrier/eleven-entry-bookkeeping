@@ -387,8 +387,21 @@ class FrancotropeBook(lv2.BookV2):
                     delegation_chains_json TEXT NOT NULL,
                     jurisdiction_debit TEXT NOT NULL,
                     jurisdiction_credit TEXT NOT NULL,
+                    meta_seal_hash TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (tenant_id, entry_id)
                 );
+
+                CREATE TRIGGER IF NOT EXISTS entry_francotrope_meta_no_update
+                BEFORE UPDATE ON entry_francotrope_meta
+                BEGIN
+                    SELECT RAISE(ABORT, 'append-only entry_francotrope_meta: UPDATE forbidden');
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS entry_francotrope_meta_no_delete
+                BEFORE DELETE ON entry_francotrope_meta
+                BEGIN
+                    SELECT RAISE(ABORT, 'append-only entry_francotrope_meta: DELETE forbidden');
+                END;
 
                 CREATE TRIGGER IF NOT EXISTS mandats_no_update
                 BEFORE UPDATE ON mandats
@@ -415,6 +428,42 @@ class FrancotropeBook(lv2.BookV2):
                 END;
                 """
             )
+            meta_cols = {
+                str(r["name"])
+                for r in cur.execute("PRAGMA table_info(entry_francotrope_meta)").fetchall()
+            }
+            if "meta_seal_hash" not in meta_cols:
+                cur.execute(
+                    "ALTER TABLE entry_francotrope_meta ADD COLUMN meta_seal_hash TEXT NOT NULL DEFAULT ''"
+                )
+
+    @staticmethod
+    def _compute_meta_seal_hash(
+        tenant_id: str,
+        entry_id: str,
+        entry_chain_hash: str,
+        prev_meta_seal_hash: str,
+        crosswalk_code: str,
+        delegation_chains_json: str,
+        jurisdiction_debit: str,
+        jurisdiction_credit: str,
+    ) -> str:
+        return _sha256_hex(
+            _canonical_json_dumps(
+                {
+                    "schema": NF11_SCHEMA_VERSION,
+                    "kind": "ENTRY_FRANCOTROPE_META_SEAL",
+                    "tenant_id": tenant_id,
+                    "entry_id": entry_id,
+                    "entry_chain_hash": entry_chain_hash,
+                    "prev_meta_seal_hash": prev_meta_seal_hash,
+                    "crosswalk_code": crosswalk_code,
+                    "delegation_chains_json": delegation_chains_json,
+                    "jurisdiction_debit": jurisdiction_debit,
+                    "jurisdiction_credit": jurisdiction_credit,
+                }
+            )
+        )
 
     # ------------------------------------------------- Mandate Registry & Revocation
 
@@ -1122,20 +1171,45 @@ class FrancotropeBook(lv2.BookV2):
                     ),
                 )
 
+                del_chains_json = _canonical_json_dumps({k: list(v) for k, v in del_map.items()})
+                prev_meta_seal = GENESIS_CHAIN_HASH
+                if seq_no > 1:
+                    prev_entry_row = cur.execute(
+                        "SELECT entry_id FROM entries WHERE tenant_id=? AND seq_no=?",
+                        (self.tenant_id, seq_no - 1),
+                    ).fetchone()
+                    if prev_entry_row is not None:
+                        prev_m_row = cur.execute(
+                            "SELECT meta_seal_hash FROM entry_francotrope_meta WHERE tenant_id=? AND entry_id=?",
+                            (self.tenant_id, prev_entry_row["entry_id"]),
+                        ).fetchone()
+                        if prev_m_row is not None and prev_m_row["meta_seal_hash"]:
+                            prev_meta_seal = str(prev_m_row["meta_seal_hash"])
+                meta_seal = self._compute_meta_seal_hash(
+                    self.tenant_id,
+                    e.entry_id,
+                    chain_hash,
+                    prev_meta_seal,
+                    fe.crosswalk_code,
+                    del_chains_json,
+                    fe.jurisdiction_debit,
+                    fe.jurisdiction_credit,
+                )
                 cur.execute(
                     """
                     INSERT INTO entry_francotrope_meta(
                         tenant_id, entry_id, crosswalk_code,
-                        delegation_chains_json, jurisdiction_debit, jurisdiction_credit
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        delegation_chains_json, jurisdiction_debit, jurisdiction_credit, meta_seal_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         self.tenant_id,
                         e.entry_id,
                         fe.crosswalk_code,
-                        _canonical_json_dumps({k: list(v) for k, v in del_map.items()}),
+                        del_chains_json,
                         fe.jurisdiction_debit,
                         fe.jurisdiction_credit,
+                        meta_seal,
                     ),
                 )
 
@@ -1225,8 +1299,10 @@ class FrancotropeBook(lv2.BookV2):
                 r["entry_id"]: {
                     "crosswalk_code": r["crosswalk_code"],
                     "delegations": json.loads(r["delegation_chains_json"]),
+                    "delegation_chains_json": r["delegation_chains_json"],
                     "jurisdiction_debit": r["jurisdiction_debit"],
                     "jurisdiction_credit": r["jurisdiction_credit"],
+                    "meta_seal_hash": str(r["meta_seal_hash"]),
                 }
                 for r in cur.execute(
                     "SELECT * FROM entry_francotrope_meta WHERE tenant_id=?",
@@ -1285,8 +1361,11 @@ class FrancotropeBook(lv2.BookV2):
 
             expected_seq = 1
             expected_prev = GENESIS_CHAIN_HASH
+            expected_prev_meta_seal = GENESIS_CHAIN_HASH
             seen_entries: Dict[str, EntryV2] = {}
             replayed_obs: Dict[str, Dict[str, Any]] = {}
+            replayed_mandate_spend: Dict[str, int] = {}
+            entry_mandates: Dict[str, Tuple[str, ...]] = {}
 
             for r in entry_rows:
                 seq_no = int(r["seq_no"])
@@ -1312,8 +1391,24 @@ class FrancotropeBook(lv2.BookV2):
                 if e.definition_version not in defs:
                     errors.append(f"Unregistered definition_version in '{e.entry_id}'")
 
-                meta = metas.get(e.entry_id, {"delegations": {}})
-                del_chains: Dict[str, List[str]] = meta["delegations"]
+                meta_row = metas.get(e.entry_id)
+                if meta_row is None:
+                    del_chains: Dict[str, List[str]] = {}
+                else:
+                    del_chains = meta_row["delegations"]
+                    exp_meta_seal = self._compute_meta_seal_hash(
+                        self.tenant_id,
+                        e.entry_id,
+                        str(r["chain_hash"]),
+                        expected_prev_meta_seal,
+                        str(meta_row["crosswalk_code"]),
+                        str(meta_row["delegation_chains_json"]),
+                        str(meta_row["jurisdiction_debit"]),
+                        str(meta_row["jurisdiction_credit"]),
+                    )
+                    if str(meta_row["meta_seal_hash"]) != exp_meta_seal:
+                        errors.append(f"entry_francotrope_meta seal tamper at '{e.entry_id}'")
+                    expected_prev_meta_seal = str(meta_row["meta_seal_hash"]) or exp_meta_seal
 
                 if e.debit_account not in accounts or e.credit_account not in accounts:
                     errors.append(f"Unknown account in '{e.entry_id}'")
@@ -1364,6 +1459,7 @@ class FrancotropeBook(lv2.BookV2):
                         ):
                             errors.append(f"Momentum mismatch at '{e.entry_id}'")
 
+                used_mids = tuple(sorted({mid for ch in del_chains.values() for mid in ch}))
                 if e.forgiveness == "owed":
                     replayed_obs[e.entry_id] = {
                         "creditor_account": e.debit_account,
@@ -1373,6 +1469,14 @@ class FrancotropeBook(lv2.BookV2):
                         "discharged_minor": 0,
                         "status": "OPEN",
                     }
+                    entry_mandates[e.entry_id] = used_mids
+                    for mid in used_mids:
+                        replayed_mandate_spend[mid] = replayed_mandate_spend.get(mid, 0) + e.amount_minor
+                        m_obj = self._load_mandate_in_tx(cur, mid)
+                        if m_obj is not None and replayed_mandate_spend[mid] > m_obj.max_amount_minor:
+                            errors.append(
+                                f"Cumulative mandate spend {replayed_mandate_spend[mid]} exceeds cap {m_obj.max_amount_minor} on '{mid}' at '{e.entry_id}'"
+                            )
                 elif e.forgiveness == "forgiven":
                     ob = replayed_obs.get(e.provenance)
                     if ob is None or (ob["principal_minor"] - ob["discharged_minor"]) != e.amount_minor:
@@ -1380,6 +1484,8 @@ class FrancotropeBook(lv2.BookV2):
                     else:
                         ob["discharged_minor"] = ob["principal_minor"]
                         ob["status"] = "FORGIVEN"
+                        for mid in entry_mandates.get(e.provenance, ()):
+                            replayed_mandate_spend[mid] = replayed_mandate_spend.get(mid, 0) - e.amount_minor
                 elif e.discharges is not None:
                     ob = replayed_obs.get(e.discharges)
                     rem = (ob["principal_minor"] - ob["discharged_minor"]) if ob else -1
@@ -1392,6 +1498,14 @@ class FrancotropeBook(lv2.BookV2):
                             if ob["discharged_minor"] == ob["principal_minor"]
                             else "PARTIAL"
                         )
+                elif e.forgiveness == "settled":
+                    for mid in used_mids:
+                        replayed_mandate_spend[mid] = replayed_mandate_spend.get(mid, 0) + e.amount_minor
+                        m_obj = self._load_mandate_in_tx(cur, mid)
+                        if m_obj is not None and replayed_mandate_spend[mid] > m_obj.max_amount_minor:
+                            errors.append(
+                                f"Cumulative mandate spend {replayed_mandate_spend[mid]} exceeds cap {m_obj.max_amount_minor} on '{mid}' at '{e.entry_id}'"
+                            )
 
                 seen_entries[e.entry_id] = e
                 expected_seq = seq_no + 1

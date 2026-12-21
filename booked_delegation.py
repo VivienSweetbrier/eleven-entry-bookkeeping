@@ -220,7 +220,7 @@ def _clean_sorted_tuple(items: Iterable[str], field_name: str, *, allow_empty: b
 def _format_utc_iso(dt: datetime) -> str:
     if dt.tzinfo is None:
         raise TimingViolationError("Server clock must return timezone-aware UTC datetime")
-    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def sign_domain_digest(keypair: PartyKeypair, domain: bytes, digest_sha256: str) -> str:
@@ -533,7 +533,12 @@ class ActionProposal:
         if self.runtime_credential_set_hash is not None:
             object.__setattr__(self, "runtime_credential_set_hash", _validate_sha256_hex(self.runtime_credential_set_hash, "runtime_credential_set_hash"))
 
-    def semantic_fingerprint(self, *, canonical_art_hash: Optional[str] = None) -> str:
+    def semantic_fingerprint(
+        self,
+        *,
+        canonical_art_hash: Optional[str] = None,
+        canonical_params_hash: Optional[str] = None,
+    ) -> str:
         """Content-addressed fingerprint blocking Rule 8 duplicates across fresh IDs, keys, or parameter salts."""
         art = canonical_art_hash or self.artifact_hash
         body: Dict[str, Any] = {
@@ -544,11 +549,16 @@ class ActionProposal:
             "counterparty": self.counterparty,
         }
         if art == EMPTY_BYTES_SHA256:
-            body["parameters_hash"] = self.parameters_hash
-            body["estimated_cost_minor"] = self.estimated_cost_minor
+            body["parameters_hash"] = canonical_params_hash or self.parameters_hash
         return _sha256_hex(_canonical_json_dumps(body))
 
-    def lineage_fingerprint(self, root_mandate_id: str, *, canonical_art_hash: Optional[str] = None) -> str:
+    def lineage_fingerprint(
+        self,
+        root_mandate_id: str,
+        *,
+        canonical_art_hash: Optional[str] = None,
+        canonical_params_hash: Optional[str] = None,
+    ) -> str:
         """Lineage-scoped Rule 8 fingerprint blocking duplicates across parent/child mandates and parameter salts."""
         art = canonical_art_hash or self.artifact_hash
         body: Dict[str, Any] = {
@@ -559,8 +569,7 @@ class ActionProposal:
             "counterparty": self.counterparty,
         }
         if art == EMPTY_BYTES_SHA256:
-            body["parameters_hash"] = self.parameters_hash
-            body["estimated_cost_minor"] = self.estimated_cost_minor
+            body["parameters_hash"] = canonical_params_hash or self.parameters_hash
         return _sha256_hex(_canonical_json_dumps(body))
 
 
@@ -650,9 +659,10 @@ class ExecutionCapabilityToken:
     ledger_seq_no: int
     enforcer_id: str
     signature_hex: str = ""
+    root_mandate_id: Optional[str] = None
 
     def payload_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "lease_id": self.lease_id,
             "action_id": self.action_id,
             "mandate_id": self.mandate_id,
@@ -668,6 +678,9 @@ class ExecutionCapabilityToken:
             "ledger_seq_no": self.ledger_seq_no,
             "enforcer_id": self.enforcer_id,
         }
+        if self.root_mandate_id is not None and self.root_mandate_id != self.mandate_id:
+            out["root_mandate_id"] = self.root_mandate_id
+        return out
 
     def digest_sha256(self) -> str:
         return _sha256_hex(_canonical_json_dumps(self.payload_dict()))
@@ -994,6 +1007,7 @@ class CapabilityProtectedTool:
                 lease_id TEXT NOT NULL UNIQUE,
                 action_id TEXT NOT NULL,
                 mandate_id TEXT NOT NULL,
+                root_mandate_id TEXT NOT NULL DEFAULT '',
                 tool_name TEXT NOT NULL,
                 tool_tx_id TEXT NOT NULL UNIQUE,
                 artifact_hash TEXT NOT NULL,
@@ -1061,6 +1075,8 @@ class CapabilityProtectedTool:
         cols = {str(r["name"]) for r in cur.execute("PRAGMA table_info(tool_executions)").fetchall()}
         if "canonical_artifact_hash" not in cols:
             cur.execute("ALTER TABLE tool_executions ADD COLUMN canonical_artifact_hash TEXT NOT NULL DEFAULT ''")
+        if "root_mandate_id" not in cols:
+            cur.execute("ALTER TABLE tool_executions ADD COLUMN root_mandate_id TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         with self._lock:
@@ -1126,23 +1142,57 @@ class CapabilityProtectedTool:
             raise OffBooksBypassError("Tool with compiled policy_gate requires canonical parameters_bytes")
         return self.policy_gate.require_admitted(parameters_bytes)
 
-    def _check_semantic_duplicate_payload_in_tx(
-        self, cur: sqlite3.Cursor, token: ExecutionCapabilityToken, payload: bytes
+    @staticmethod
+    def _compute_tool_semantic_key(
+        token: ExecutionCapabilityToken,
+        payload: bytes,
+        parameters_bytes: Optional[bytes],
     ) -> str:
-        canon_art = canonical_artifact_hash(payload)
         if payload:
-            dup = cur.execute(
-                """
-                SELECT lease_id FROM tool_executions
-                WHERE mandate_id=? AND tool_name=? AND canonical_artifact_hash=?
-                """,
-                (token.mandate_id, self.tool_name, canon_art),
-            ).fetchone()
-            if dup is not None:
-                raise DuplicateActionError(
-                    f"Rule 8: Semantic duplicate payload refused on '{self.tool_name}' (canonical_artifact_hash={canon_art[:12]})"
+            return _sha256_hex(
+                _canonical_json_dumps(
+                    {
+                        "proposed_action": token.proposed_action,
+                        "counterparty": token.counterparty,
+                        "canonical_artifact_hash": canonical_artifact_hash(payload),
+                    }
                 )
-        return canon_art
+            )
+        canon_params = canonical_artifact_hash(parameters_bytes) if parameters_bytes is not None else token.parameters_hash
+        return _sha256_hex(
+            _canonical_json_dumps(
+                {
+                    "empty_artifact_rpc": True,
+                    "proposed_action": token.proposed_action,
+                    "counterparty": token.counterparty,
+                    "canonical_params_hash": canon_params,
+                }
+            )
+        )
+
+    def _check_semantic_duplicate_payload_in_tx(
+        self,
+        cur: sqlite3.Cursor,
+        token: ExecutionCapabilityToken,
+        payload: bytes,
+        parameters_bytes: Optional[bytes] = None,
+    ) -> str:
+        eff_root = token.root_mandate_id or token.mandate_id
+        canon_key = self._compute_tool_semantic_key(token, payload, parameters_bytes)
+        dup = cur.execute(
+            """
+            SELECT lease_id FROM tool_executions
+            WHERE COALESCE(NULLIF(root_mandate_id, ''), mandate_id)=?
+              AND tool_name=?
+              AND canonical_artifact_hash=?
+            """,
+            (eff_root, self.tool_name, canon_key),
+        ).fetchone()
+        if dup is not None:
+            raise DuplicateActionError(
+                f"Rule 8: Semantic duplicate payload refused on '{self.tool_name}' across lineage '{eff_root}' (key={canon_key[:12]})"
+            )
+        return canon_key
 
     def _verify_token_time_and_revocation(
         self, cur: sqlite3.Cursor, token: ExecutionCapabilityToken
@@ -1183,11 +1233,11 @@ class CapabilityProtectedTool:
             raise OffBooksBypassError(
                 f"Payload SHA-256 mismatch ({actual_hash[:12]} != approved {token.artifact_hash[:12]}); tampered artifact refused"
             )
-        canon_art = self._check_semantic_duplicate_payload_in_tx(cur, token, payload)
         if self.require_parameters_bytes and parameters_bytes is None:
             raise OffBooksBypassError("Tool requires canonical parameters_bytes matching token.parameters_hash")
         if parameters_bytes is not None and hashlib.sha256(parameters_bytes).hexdigest() != token.parameters_hash:
             raise OffBooksBypassError("Parameters SHA-256 mismatch; tampered parameters refused")
+        canon_art = self._check_semantic_duplicate_payload_in_tx(cur, token, payload, parameters_bytes=parameters_bytes)
         _require_non_neg_int(actual_cost_minor, "actual_cost_minor")
         if actual_cost_minor < self.min_cost_minor:
             raise OffBooksBypassError(
@@ -1262,14 +1312,15 @@ class CapabilityProtectedTool:
                 cur.execute(
                     """
                     INSERT INTO tool_executions(
-                        lease_id, action_id, mandate_id, tool_name, tool_tx_id,
+                        lease_id, action_id, mandate_id, root_mandate_id, tool_name, tool_tx_id,
                         artifact_hash, canonical_artifact_hash, result_hash, actual_cost_minor, executed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         token.lease_id,
                         token.action_id,
                         token.mandate_id,
+                        token.root_mandate_id or token.mandate_id,
                         self.tool_name,
                         tool_tx_id,
                         token.artifact_hash,
@@ -1421,6 +1472,8 @@ class BookedDelegationEnforcer:
         self.tenant_id = _require_non_empty_str(tenant_id, "tenant_id")
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.checkpoint_verifier = checkpoint_verifier
+        if checkpoint_verifier is not None and hasattr(checkpoint_verifier, "bind_tenant"):
+            checkpoint_verifier.bind_tenant(self.tenant_id)
         self.default_lease_ttl_seconds = _require_pos_int(default_lease_ttl_seconds, "default_lease_ttl_seconds")
         self.cap_lease_ttl_to_window = bool(cap_lease_ttl_to_window)
         self.max_submandates_per_parent = _require_pos_int(max_submandates_per_parent, "max_submandates_per_parent")
@@ -1639,13 +1692,22 @@ class BookedDelegationEnforcer:
                 BEGIN SELECT RAISE(ABORT, 'append-only bd_proposed_mandates: DELETE forbidden'); END;
 
                 CREATE TRIGGER IF NOT EXISTS bd_meta_guard_update BEFORE UPDATE ON bd_meta
-                WHEN OLD.meta_key = 'last_server_ts' AND (NEW.meta_val < OLD.meta_val OR NEW.meta_val NOT LIKE '%Z')
+                WHEN OLD.meta_key = 'last_server_ts' AND (
+                    LENGTH(NEW.meta_val) != 27
+                    OR NEW.meta_val NOT GLOB '????-??-??T??:??:??.??????Z'
+                    OR NEW.meta_val < OLD.meta_val
+                )
                 BEGIN SELECT RAISE(ABORT, 'monotonic bd_meta last_server_ts rollback forbidden'); END;
                 CREATE TRIGGER IF NOT EXISTS bd_meta_no_delete BEFORE DELETE ON bd_meta
                 BEGIN SELECT RAISE(ABORT, 'append-only bd_meta: DELETE forbidden'); END;
 
                 CREATE TRIGGER IF NOT EXISTS bd_actions_guard_update BEFORE UPDATE ON bd_actions
                 WHEN OLD.status IN ('DISCHARGED', 'DISCHARGED_BREACH')
+                    OR NEW.status NOT IN ('LEASED', 'EXECUTED', 'HALTED', 'REVIEWED_ACCEPTED', 'REVIEWED_FLAGGED', 'DISCHARGED', 'DISCHARGED_BREACH')
+                    OR (OLD.status != 'LEASED' AND NEW.status = 'LEASED')
+                    OR (OLD.status IN ('REVIEWED_ACCEPTED', 'REVIEWED_FLAGGED', 'HALTED') AND NEW.status = 'EXECUTED')
+                    OR (OLD.status = 'REVIEWED_FLAGGED' AND NEW.status NOT IN ('REVIEWED_FLAGGED', 'DISCHARGED', 'DISCHARGED_BREACH'))
+                    OR (OLD.status = 'HALTED' AND NEW.status NOT IN ('HALTED', 'DISCHARGED_BREACH'))
                     OR NEW.mandate_id != OLD.mandate_id
                     OR NEW.semantic_fingerprint != OLD.semantic_fingerprint
                     OR NEW.idempotency_key IS NOT OLD.idempotency_key
@@ -1662,9 +1724,9 @@ class BookedDelegationEnforcer:
                     OR NEW.owed_entry_id != OLD.owed_entry_id
                     OR NEW.owed_amount_minor != OLD.owed_amount_minor
                     OR NEW.token_json != OLD.token_json
-                    OR (OLD.approval_json IS NOT NULL AND NEW.approval_json IS NULL)
+                    OR (OLD.approval_json IS NOT NULL AND NEW.approval_json IS NOT OLD.approval_json)
                     OR (OLD.actual_cost_minor IS NOT NULL AND NEW.actual_cost_minor IS NOT OLD.actual_cost_minor)
-                BEGIN SELECT RAISE(ABORT, 'immutable bd_actions column or terminal status UPDATE forbidden'); END;
+                BEGIN SELECT RAISE(ABORT, 'immutable bd_actions column or invalid status transition UPDATE forbidden'); END;
                 CREATE TRIGGER IF NOT EXISTS bd_actions_no_delete BEFORE DELETE ON bd_actions
                 BEGIN SELECT RAISE(ABORT, 'append-only bd_actions: DELETE forbidden'); END;
 
@@ -2025,12 +2087,19 @@ class BookedDelegationEnforcer:
                 f"Checkpoint fork or tamper detected at anchored seq_no={latest.seq_no}"
             )
 
+    def _get_checkpoint_latest(self) -> Optional[CheckpointAnchor]:
+        if self.checkpoint_verifier is None:
+            return None
+        if hasattr(self.checkpoint_verifier, "latest_for_tenant"):
+            return self.checkpoint_verifier.latest_for_tenant(self.tenant_id)
+        return self.checkpoint_verifier.latest
+
     def _anchor_checkpoint_from_cur(
         self, cur: sqlite3.Cursor, ledger_signer: PartyKeypair, anchored_at: str
     ) -> Optional[Dict[str, Any]]:
         if self.checkpoint_verifier is None:
             return None
-        latest = self.checkpoint_verifier.latest
+        latest = self._get_checkpoint_latest()
         self._verify_local_tip_against_checkpoint_in_tx(cur, latest)
         prev_seq = latest.seq_no if latest is not None else 0
         rows = cur.execute(
@@ -2123,6 +2192,10 @@ class BookedDelegationEnforcer:
             raise AuthorityViolationError(
                 f"Rule 12: Accountable party '{mandate.accountable_party_id}' has kind '{acc_row['party_kind']}'; must be human or office"
             )
+        if mandate.delegate_id == mandate.principal_id:
+            raise AuthorityViolationError("Rule 1/4/12: Principal cannot be assigned as delegate (circular self-review/discharge forbidden)")
+        if mandate.delegate_id == mandate.accountable_party_id:
+            raise AuthorityViolationError("Rule 1/12: Accountable party cannot be assigned as delegate (self-discharge forbidden)")
         prin_row = self._get_party_in_tx(cur, mandate.principal_id)
         if prin_row["party_kind"] not in ACCOUNTABLE_PARTY_KINDS:
             raise AuthorityViolationError(
@@ -2175,6 +2248,7 @@ class BookedDelegationEnforcer:
         if not set(mandate.allowed_tools).issubset(set(parent_act["bound_tools"])):
             raise AuthorityViolationError("Rule 5: Submandate allowed_tools exceed parent ActivationReceipt.bound_tools")
         parent_chain = self._get_chain_mandates_in_tx(cur, parent.mandate_id)
+        self._assert_no_circular_delegation(mandate, parent_chain)
         if self._active_chain_revocations_in_tx(cur, parent_chain, now_utc):
             raise AuthorityViolationError(f"Rule 5/6: Cannot subdelegate under revoked or suspended parent chain '{parent.mandate_id}'")
         if any(now_utc >= _parse_iso_utc(m.valid_until) for m in parent_chain):
@@ -2196,6 +2270,18 @@ class BookedDelegationEnforcer:
                 f"Rule 5: Subdelegation depth {depth} exceeds parent remaining cap {parent.max_subdelegation_depth}"
             )
         return depth, str(parent_row["book_entry_id"])
+
+    @staticmethod
+    def _assert_no_circular_delegation(mandate: BookedMandate, parent_chain: Sequence[BookedMandate]) -> None:
+        ancestor_seats: Set[str] = set()
+        for anc in parent_chain:
+            ancestor_seats.update(
+                (anc.principal_id, anc.delegator_id, anc.delegate_id, anc.reviewer_id, anc.accountable_party_id)
+            )
+        if mandate.delegate_id in ancestor_seats:
+            raise AuthorityViolationError(
+                f"Rule 4/5/12: Circular delegation forbidden; delegate '{mandate.delegate_id}' already holds a seat in ancestor chain"
+            )
 
     def _assert_submandate_narrowing(self, child: BookedMandate, parent: BookedMandate) -> None:
         parent_eff_actions = set(parent.allowed_actions) - set(parent.forbidden_actions)
@@ -2558,6 +2644,8 @@ class BookedDelegationEnforcer:
             return False
         if approval is None:
             raise AuthorityViolationError(f"Rule 4: Action '{proposal.proposed_action}' requires signed ReleaseApproval from '{mandate.reviewer_id}'")
+        if approval.reviewer_id == mandate.delegate_id:
+            raise AuthorityViolationError("Rule 4/12: Delegate cannot sign its own ReleaseApproval")
         if approval.reviewer_id not in (mandate.reviewer_id, mandate.principal_id):
             raise AuthorityViolationError(f"Rule 4: Approver '{approval.reviewer_id}' lacks release authority")
         approved_dt = _parse_iso_utc(approval.approved_at)
@@ -2568,10 +2656,13 @@ class BookedDelegationEnforcer:
             )
         if not self._approval_matches_proposal(approval, proposal):
             raise AuthorityViolationError("Rule 4: ReleaseApproval hash/parameter/artifact/counterparty mismatch (tamper detected)")
-        dc_low = proposal.data_class.lower()
-        if any(tok in dc_low for tok in SENSITIVE_DATA_CLASS_TOKENS) and approval.data_class != proposal.data_class:
+        if proposal.data_class.lower() != "public" and approval.data_class != proposal.data_class:
             raise AuthorityViolationError(
-                f"Rule 4: Sensitive data_class '{proposal.data_class}' requires explicit data_class binding in ReleaseApproval"
+                f"Rule 4: Non-public data_class '{proposal.data_class}' requires explicit data_class binding in ReleaseApproval"
+            )
+        if approval.expected_external_effect != proposal.expected_external_effect:
+            raise AuthorityViolationError(
+                "Rule 4: ReleaseApproval must explicitly bind expected_external_effect matching ActionProposal"
             )
         rev_row = self._get_party_in_tx(cur, approval.reviewer_id)
         if not verify_domain_digest(
@@ -2677,6 +2768,26 @@ class BookedDelegationEnforcer:
         if policy_decision is not None:
             reason_obj["compiled_policy_gate"] = policy_decision.to_ledger_dict()
 
+    @staticmethod
+    def _canonicalize_optional_bytes(
+        raw: Optional[bytes], expected_hash: str, label: str
+    ) -> Optional[str]:
+        if raw is None:
+            return None
+        if hashlib.sha256(raw).hexdigest() != expected_hash:
+            raise OffBooksBypassError(f"{label} SHA-256 mismatch against proposal.{label.replace('_bytes', '_hash')}")
+        return canonical_artifact_hash(raw)
+
+    def _canonicalize_proposal_inputs(
+        self,
+        proposal: ActionProposal,
+        artifact_bytes: Optional[bytes],
+        parameters_bytes: Optional[bytes],
+    ) -> Tuple[Optional[str], Optional[str]]:
+        canon_art = self._canonicalize_optional_bytes(artifact_bytes, proposal.artifact_hash, "artifact_bytes")
+        canon_params = self._canonicalize_optional_bytes(parameters_bytes, proposal.parameters_hash, "parameters_bytes")
+        return canon_art, canon_params
+
     def propose_and_mint_lease(
         self,
         proposal: ActionProposal,
@@ -2689,11 +2800,7 @@ class BookedDelegationEnforcer:
     ) -> ExecutionCapabilityToken:
         """Stage 4.4 atomic gate: enforces Rules 1–6 & 8 (+ optional compiled policy_gate), books 'owed' entry, and mints single-use capability token."""
         ttl = self.default_lease_ttl_seconds if lease_ttl_seconds is None else _require_pos_int(lease_ttl_seconds, "lease_ttl_seconds")
-        canon_art: Optional[str] = None
-        if artifact_bytes is not None:
-            if hashlib.sha256(artifact_bytes).hexdigest() != proposal.artifact_hash:
-                raise OffBooksBypassError("artifact_bytes SHA-256 mismatch against proposal.artifact_hash")
-            canon_art = canonical_artifact_hash(artifact_bytes)
+        canon_art, canon_params = self._canonicalize_proposal_inputs(proposal, artifact_bytes, parameters_bytes)
         policy_decision = self._enforce_enforcer_policy_gate(proposal, parameters_bytes)
         gate_blocked_msg: Optional[str] = None
         with self.book._lock:
@@ -2719,7 +2826,11 @@ class BookedDelegationEnforcer:
                     self._commit_with_checkpoint_in_tx(cur, enforcer_signer, now_iso)
                     gate_blocked_msg = f"Rule 4: Gate decision is '{approval.gate_decision}', execution blocked (recorded on-book)"
                 else:
-                    fp = proposal.lineage_fingerprint(chain[-1].mandate_id, canonical_art_hash=canon_art)
+                    fp = proposal.lineage_fingerprint(
+                        chain[-1].mandate_id,
+                        canonical_art_hash=canon_art,
+                        canonical_params_hash=canon_params,
+                    )
                     self._check_duplicate_action_rule8_in_tx(cur, proposal, fp)
                     self._check_limits_along_chain_in_tx(cur, chain, proposal, now_utc)
 
@@ -2793,6 +2904,7 @@ class BookedDelegationEnforcer:
                         expires_at=exp_iso,
                         ledger_seq_no=seq_no,
                         enforcer_id=self.enforcer_id,
+                        root_mandate_id=chain[-1].mandate_id,
                     )
                     tok_sig = sign_domain_digest(enforcer_signer, DELEGATION_CAP_TOKEN_DOMAIN, unsigned_tok.digest_sha256())
                     token = replace(unsigned_tok, signature_hex=tok_sig)
@@ -2924,6 +3036,9 @@ class BookedDelegationEnforcer:
             raise TimingViolationError(
                 f"Rule 6: Escalation ReleaseApproval approved_at ({escalation_approval.approved_at}) exceeds server clock; pre-signed future approval refused"
             )
+        chain_delegates = {m.delegate_id for m in chain}
+        if escalation_approval.reviewer_id in chain_delegates:
+            raise AuthorityViolationError("Rule 6/12: Delegate cannot sign its own escalation approval")
         allowed_reviewers = {m.reviewer_id for m in chain} | {m.principal_id for m in chain}
         if escalation_approval.reviewer_id not in allowed_reviewers or not self._escalation_fields_match(escalation_approval, action_row):
             raise AuthorityViolationError("Rule 6: Escalation approval reviewer or action fields do not match in-flight action")
@@ -3270,6 +3385,8 @@ class BookedDelegationEnforcer:
                     raise AuthorityViolationError(
                         f"Rule 11: Action '{review.action_id}' lacks verified ExternalExecutionReceipt; delegate self-report refused"
                     )
+                if review.reviewer_id == mandate.delegate_id:
+                    raise AuthorityViolationError("Rule 7/12: Delegate cannot review its own action")
                 if review.reviewer_id not in (mandate.reviewer_id, mandate.principal_id):
                     raise AuthorityViolationError(f"Reviewer '{review.reviewer_id}' lacks review authority")
                 rev_party = self._get_party_in_tx(cur, review.reviewer_id)
@@ -3669,6 +3786,8 @@ class BookedDelegationEnforcer:
                     raise AuthorityViolationError(
                         f"Rule 10: Only principal or accountable party may discharge '{discharge.action_id}'; '{discharge.discharger_id}' refused"
                     )
+                if discharge.discharger_id == mandate.delegate_id:
+                    raise AuthorityViolationError("Rule 10/12: Delegate cannot discharge its own obligation")
                 dis_party = self._get_party_in_tx(cur, discharge.discharger_id)
                 if dis_party["party_kind"] not in ACCOUNTABLE_PARTY_KINDS:
                     raise AuthorityViolationError("Rule 10/12: Non-human/LLM party cannot discharge or self-forgive obligations")
@@ -3960,6 +4079,22 @@ class BookedDelegationEnforcer:
                 errors.append(f"Invalid ReleaseApproval Ed25519 signature on bd_actions['{r['action_id']}']")
         return errors
 
+    @staticmethod
+    def _verify_approval_envelope_parity(aid: str, row: sqlite3.Row, reason: Dict[str, Any]) -> Optional[str]:
+        exp_digest = reason.get("release_approval_digest")
+        raw_app = row["approval_json"]
+        if not exp_digest:
+            if raw_app:
+                return f"Sidecar tamper: bd_actions['{aid}'].approval_json injected without BookV2 release_approval_digest"
+            return None
+        if not raw_app:
+            return f"Sidecar tamper: bd_actions['{aid}'].approval_json erased despite BookV2 release_approval_digest"
+        env = json.loads(raw_app)
+        actual_digest = _sha256_hex(_canonical_json_dumps(env.get("payload", {})))
+        if actual_digest != exp_digest or str(env.get("digest_sha256", "")) != exp_digest:
+            return f"Sidecar tamper: bd_actions['{aid}'].approval_json digest disagrees with BookV2 release_approval_digest"
+        return None
+
     def _verify_action_cost_and_approval_parity(
         self,
         aid: str,
@@ -3973,13 +4108,32 @@ class BookedDelegationEnforcer:
             return f"Sidecar tamper: bd_actions['{aid}'].estimated_cost_minor disagrees with BookV2"
         if str(row["leased_at"]) != entry_posted.get(str(row["owed_entry_id"]), ""):
             return f"Sidecar tamper: bd_actions['{aid}'].leased_at disagrees with BookV2 posted_at"
-        if reason.get("release_approval_digest") and not row["approval_json"]:
-            return f"Sidecar tamper: bd_actions['{aid}'].approval_json erased despite BookV2 release_approval_digest"
+        app_err = self._verify_approval_envelope_parity(aid, row, reason)
+        if app_err is not None:
+            return app_err
         expected_actual = receipt_costs.get(aid)
         actual_val = None if row["actual_cost_minor"] is None else int(row["actual_cost_minor"])
         if actual_val != expected_actual:
             return f"Sidecar tamper: bd_actions['{aid}'].actual_cost_minor disagrees with bd_receipts"
         return None
+
+    @staticmethod
+    def _expected_action_status(
+        aid: str,
+        receipt_costs: Dict[str, int],
+        review_statuses: Dict[str, str],
+        discharge_breach: Dict[str, int],
+        incident_actions: Set[str],
+    ) -> str:
+        if aid in discharge_breach:
+            return "DISCHARGED_BREACH" if discharge_breach[aid] == 1 else "DISCHARGED"
+        if aid in incident_actions:
+            return "HALTED"
+        if aid in review_statuses:
+            return review_statuses[aid]
+        if aid in receipt_costs:
+            return "EXECUTED"
+        return "LEASED"
 
     def _verify_action_status_parity(
         self,
@@ -3990,16 +4144,9 @@ class BookedDelegationEnforcer:
         discharge_breach: Dict[str, int],
         incident_actions: Set[str],
     ) -> Optional[str]:
-        if st == "DISCHARGED" and discharge_breach.get(aid) != 0:
-            return f"Sidecar tamper: bd_actions['{aid}'].status='DISCHARGED' lacks clean discharge"
-        if st == "DISCHARGED_BREACH" and discharge_breach.get(aid) != 1:
-            return f"Sidecar tamper: bd_actions['{aid}'].status='DISCHARGED_BREACH' lacks breach discharge"
-        if st == "EXECUTED" and aid not in receipt_costs:
-            return f"Sidecar tamper: bd_actions['{aid}'].status='EXECUTED' lacks receipt"
-        if st in ("REVIEWED_ACCEPTED", "REVIEWED_FLAGGED") and review_statuses.get(aid) != st:
-            return f"Sidecar tamper: bd_actions['{aid}'].status='{st}' disagrees with bd_reviews"
-        if st == "HALTED" and aid not in incident_actions:
-            return f"Sidecar tamper: bd_actions['{aid}'].status='HALTED' lacks bd_incidents"
+        expected = self._expected_action_status(aid, receipt_costs, review_statuses, discharge_breach, incident_actions)
+        if st != expected:
+            return f"Sidecar tamper: bd_actions['{aid}'].status='{st}' disagrees with expected '{expected}'"
         return None
 
     def _verify_single_action_parity(
@@ -4036,7 +4183,10 @@ class BookedDelegationEnforcer:
         }
         review_statuses: Dict[str, str] = {}
         for r in cur.execute("SELECT action_id, outcome FROM bd_reviews WHERE tenant_id=? ORDER BY recorded_at ASC", (self.tenant_id,)):
-            review_statuses[str(r["action_id"])] = (
+            aid_r = str(r["action_id"])
+            if review_statuses.get(aid_r) == "REVIEWED_FLAGGED":
+                continue
+            review_statuses[aid_r] = (
                 "REVIEWED_ACCEPTED" if r["outcome"] in ("accepted", "accepted_with_remediation") else "REVIEWED_FLAGGED"
             )
         discharge_breach = {
@@ -4125,6 +4275,30 @@ class BookedDelegationEnforcer:
             if row["lease_id"] not in exec_leases
         ]
 
+    @staticmethod
+    def _check_single_tool_policy_attestations(
+        tool: CapabilityProtectedTool,
+        book_cpg_by_lease: Dict[str, Dict[str, Any]],
+    ) -> List[str]:
+        mismatches: List[str] = []
+        attested_leases: Set[str] = set()
+        for att in tool.policy_attestations:
+            lid = str(att["lease_id"])
+            attested_leases.add(lid)
+            if int(att["gate_code"]) != 0:
+                mismatches.append(f"Non-admitted tool policy attestation on lease '{lid}': {att['gate_name']}")
+            if lid in book_cpg_by_lease:
+                bc = book_cpg_by_lease[lid]
+                if str(att["decision_sha256"]) != str(bc.get("decision_sha256")) or str(att["wasm_sha256"]) != str(bc.get("wasm_sha256")):
+                    mismatches.append(f"Tool policy attestation mismatch vs BookV2 on lease '{lid}'")
+        for ex in tool.execution_log:
+            lid = str(ex["lease_id"])
+            if lid in book_cpg_by_lease and lid not in attested_leases:
+                mismatches.append(
+                    f"Missing tool-side policy attestation for gated lease '{lid}' on tool '{tool.tool_name}'"
+                )
+        return mismatches
+
     def _collect_policy_attestation_mismatches_in_tx(
         self, cur: sqlite3.Cursor, protected_tools: Sequence[CapabilityProtectedTool]
     ) -> List[str]:
@@ -4137,14 +4311,7 @@ class BookedDelegationEnforcer:
                 book_cpg_by_lease[str(reason["lease_id"])] = reason["compiled_policy_gate"]
         mismatches: List[str] = []
         for tool in protected_tools:
-            for att in tool.policy_attestations:
-                lid = str(att["lease_id"])
-                if int(att["gate_code"]) != 0:
-                    mismatches.append(f"Non-admitted tool policy attestation on lease '{lid}': {att['gate_name']}")
-                if lid in book_cpg_by_lease:
-                    bc = book_cpg_by_lease[lid]
-                    if str(att["decision_sha256"]) != str(bc.get("decision_sha256")) or str(att["wasm_sha256"]) != str(bc.get("wasm_sha256")):
-                        mismatches.append(f"Tool policy attestation mismatch vs BookV2 on lease '{lid}'")
+            mismatches.extend(self._check_single_tool_policy_attestations(tool, book_cpg_by_lease))
         return mismatches
 
     @staticmethod
@@ -4190,7 +4357,7 @@ class BookedDelegationEnforcer:
         checkpoint_ok = True
         checkpoint_seq = None
         if self.checkpoint_verifier is not None:
-            latest = self.checkpoint_verifier.latest
+            latest = self._get_checkpoint_latest()
             if latest is None:
                 checkpoint_ok = (book_report.entry_count == 0)
             else:

@@ -767,7 +767,14 @@ class PostQuantumBook(lv2.BookV2):
 
         with self._lock:
             cur = self._conn.cursor()
-            # 1. Audit all PQKeyBindings
+            # 1. Audit all PQKeyBindings against parties registry + dual signatures
+            parties_map = {
+                str(pr["party_id"]): str(pr["public_key_hex"]).lower()
+                for pr in cur.execute(
+                    "SELECT party_id, public_key_hex FROM parties WHERE tenant_id=?",
+                    (self.tenant_id,),
+                ).fetchall()
+            }
             b_rows = cur.execute(
                 "SELECT * FROM pq_party_bindings WHERE tenant_id=? ORDER BY party_id ASC",
                 (self.tenant_id,),
@@ -785,6 +792,11 @@ class PostQuantumBook(lv2.BookV2):
                 )
                 if not b_obj.verify_dual_signatures():
                     errors.append(f"Corrupted PQKeyBinding dual signature for '{br['party_id']}'")
+                reg_ed = parties_map.get(str(br["party_id"]))
+                if reg_ed is None or str(br["ed25519_public_key_hex"]).lower() != reg_ed:
+                    errors.append(
+                        f"PQKeyBinding Ed25519 key mismatch vs parties registry for '{br['party_id']}'"
+                    )
                 bindings_map[br["party_id"]] = br["slh_dsa_public_key_hex"]
 
             # 2. Replay all entries & PQ seals
@@ -822,16 +834,22 @@ class PostQuantumBook(lv2.BookV2):
 
                 pq_sigs = json.loads(seal_row["pq_signatures_json"])
                 exp_sigs_sha = _sha256_hex(_canonical_json_dumps(pq_sigs))
+                if str(seal_row["crypto_suite"]) != suite:
+                    errors.append(
+                        f"seq {seq} ({eid}): pq_entry_seals crypto_suite '{seal_row['crypto_suite']}' disagrees with Axis-9 suite '{suite}'"
+                    )
+                if str(seal_row["pq_sigs_sha256"]) != exp_sigs_sha:
+                    errors.append(f"seq {seq} ({eid}): pq_sigs_sha256 column mismatch")
                 exp_seal = self._compute_pq_seal_hash(
                     seal_row["prev_pq_seal_hash"],
                     seq,
                     er["chain_hash"],
-                    seal_row["crypto_suite"],
+                    suite,
                     exp_sigs_sha,
                 )
                 if seal_row["pq_seal_hash"] != exp_seal:
                     errors.append(f"seq {seq} ({eid}): pq_seal_hash mismatch")
-                if seq > 1 and seal_row["prev_pq_seal_hash"] != head_pq_seal:
+                if seal_row["prev_pq_seal_hash"] != head_pq_seal:
                     errors.append(f"seq {seq} ({eid}): broken prev_pq_seal_hash chain")
                 head_pq_seal = seal_row["pq_seal_hash"]
 

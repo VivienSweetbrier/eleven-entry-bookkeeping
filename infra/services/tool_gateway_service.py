@@ -57,6 +57,7 @@ def _token_from_dict(data: Dict[str, Any]) -> ExecutionCapabilityToken:
             ledger_seq_no=_require_strict_int(data["ledger_seq_no"], "ledger_seq_no", min_value=1),
             enforcer_id=str(data["enforcer_id"]),
             signature_hex=str(data.get("signature_hex", "")),
+            root_mandate_id=str(data["root_mandate_id"]) if data.get("root_mandate_id") is not None else None,
         )
     except HTTPException:
         raise

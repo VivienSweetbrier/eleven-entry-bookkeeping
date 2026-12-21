@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from dataclasses import asdict
 from datetime import datetime, timezone
+import inspect
 import json
 from pathlib import Path
 import secrets
@@ -440,7 +441,7 @@ def _probe_checkpoint_reachable(enforcer: BookedDelegationEnforcer) -> None:
     if enforcer.checkpoint_verifier is None:
         return
     try:
-        _ = enforcer.checkpoint_verifier.latest
+        _ = enforcer._get_checkpoint_latest()
     except Exception as exc:
         raise HTTPException(
             status_code=503,
@@ -469,21 +470,28 @@ def _restore_sqlite_snapshot(backup_conn: sqlite3.Connection, target_conn: sqlit
         backup_conn.close()
 
 
-def _anchor_deferred_checkpoint_or_restore(
-    enforcer: BookedDelegationEnforcer,
-    ledger_signer: PartyKeypair,
-    backup_conn: sqlite3.Connection,
-) -> None:
-    if enforcer.checkpoint_verifier is None:
-        return
+def _mirror_supports_before_commit(pg_mirror: Any) -> bool:
     try:
-        enforcer._anchor_checkpoint_after_commit(ledger_signer, _format_utc_iso(enforcer._clock()))
-    except Exception as exc:
-        _restore_sqlite_snapshot(backup_conn, enforcer.book._conn)
-        raise HTTPException(
-            status_code=503,
-            detail=f"External checkpoint anchor failed (fail-closed; SQLite restored): {exc}",
-        ) from exc
+        params = inspect.signature(pg_mirror.sync_from_enforcer).parameters
+    except (TypeError, ValueError):
+        return False
+    return "before_commit" in params
+
+
+def _sync_pg_and_anchor_deferred(
+    enforcer: BookedDelegationEnforcer,
+    pg_mirror: Any,
+    ledger_signer: PartyKeypair,
+) -> Dict[str, Any]:
+    def _anchor_now() -> None:
+        if enforcer.checkpoint_verifier is not None:
+            enforcer._anchor_checkpoint_after_commit(ledger_signer, _format_utc_iso(enforcer._clock()))
+
+    if _mirror_supports_before_commit(pg_mirror):
+        return dict(pg_mirror.sync_from_enforcer(enforcer, before_commit=_anchor_now))
+    res = dict(pg_mirror.sync_from_enforcer(enforcer))
+    _anchor_now()
+    return res
 
 
 def _run_atomic_mirrored_mutation(
@@ -504,14 +512,13 @@ def _run_atomic_mirrored_mutation(
     finally:
         enforcer._defer_checkpoint = False
     try:
-        mirror_res = dict(pg_mirror.sync_from_enforcer(enforcer))
+        mirror_res = _sync_pg_and_anchor_deferred(enforcer, pg_mirror, ledger_signer)
     except Exception as exc:
         _restore_sqlite_snapshot(backup_conn, enforcer.book._conn)
         raise HTTPException(
             status_code=503,
-            detail=f"PostgreSQL mirror sync failed (fail-closed; SQLite restored): {exc}",
+            detail=f"PostgreSQL mirror or external checkpoint failed (fail-closed; SQLite restored): {exc}",
         ) from exc
-    _anchor_deferred_checkpoint_or_restore(enforcer, ledger_signer, backup_conn)
     backup_conn.close()
     return result, mirror_res
 
@@ -630,6 +637,38 @@ def _register_core_routes(
         return asdict(snap)
 
 
+def _check_parent_subdelegation_in_tx(
+    enforcer: BookedDelegationEnforcer, cur: sqlite3.Cursor, mandate: BookedMandate
+) -> bool:
+    assert mandate.parent_mandate_id is not None
+    try:
+        parent, _ = enforcer._load_mandate_in_tx(cur, mandate.parent_mandate_id)
+        parent_chain = enforcer._get_chain_mandates_in_tx(cur, parent.mandate_id)
+    except Exception:
+        return False
+    if not parent.allow_subdelegation or parent.delegate_id != mandate.delegator_id:
+        return False
+    act_row = cur.execute(
+        "SELECT 1 FROM bd_activations WHERE tenant_id=? AND mandate_id=?",
+        (enforcer.tenant_id, parent.mandate_id),
+    ).fetchone()
+    if act_row is None:
+        return False
+    now_utc = _parse_iso_utc(_format_utc_iso(enforcer._clock()))
+    if enforcer._active_chain_revocations_in_tx(cur, parent_chain, now_utc):
+        return False
+    return all(now_utc < _parse_iso_utc(m.valid_until) for m in parent_chain)
+
+
+def _is_active_subdelegating_parent(enforcer: BookedDelegationEnforcer, mandate: BookedMandate) -> bool:
+    if mandate.parent_mandate_id is None:
+        return False
+    allowed = False
+    with enforcer.book._lock:
+        allowed = _check_parent_subdelegation_in_tx(enforcer, enforcer.book._conn.cursor(), mandate)
+    return allowed
+
+
 def _allowed_propose_mandate_pubs(enforcer: BookedDelegationEnforcer, mandate: BookedMandate) -> List[str]:
     if mandate.delegate_id == mandate.delegator_id:
         raise HTTPException(status_code=403, detail="Delegator cannot self-delegate mandate proposal")
@@ -639,7 +678,7 @@ def _allowed_propose_mandate_pubs(enforcer: BookedDelegationEnforcer, mandate: B
         extra_pubs.append(prin_info[1])
     del_info = _lookup_registered_party_info(enforcer, mandate.delegator_id)
     if del_info is not None:
-        if del_info[0] in ("human", "office") or mandate.parent_mandate_id is not None:
+        if del_info[0] in ("human", "office") or _is_active_subdelegating_parent(enforcer, mandate):
             extra_pubs.append(del_info[1])
     return extra_pubs
 

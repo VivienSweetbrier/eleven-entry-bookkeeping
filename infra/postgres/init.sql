@@ -26,7 +26,7 @@ BEGIN
         RAISE EXCEPTION 'bd_meta schema_version is immutable'
             USING ERRCODE = 'check_violation';
     END IF;
-    IF OLD.meta_key = 'last_server_clock_utc' AND (NEW.meta_val::timestamptz < OLD.meta_val::timestamptz) THEN
+    IF OLD.meta_key IN ('last_server_ts', 'last_server_clock_utc') AND (NEW.meta_val::timestamptz < OLD.meta_val::timestamptz) THEN
         RAISE EXCEPTION 'bd_meta monotonic clock rollback forbidden (% < %)', NEW.meta_val, OLD.meta_val
             USING ERRCODE = 'check_violation';
     END IF;
@@ -68,6 +68,13 @@ BEGIN
         RAISE EXCEPTION 'bd_actions terminal row (%) cannot be modified', OLD.status
             USING ERRCODE = 'check_violation';
     END IF;
+    IF (OLD.status <> 'LEASED' AND NEW.status = 'LEASED')
+        OR (OLD.status IN ('REVIEWED_ACCEPTED', 'REVIEWED_FLAGGED', 'HALTED') AND NEW.status = 'EXECUTED')
+        OR (OLD.status = 'REVIEWED_FLAGGED' AND NEW.status NOT IN ('REVIEWED_FLAGGED', 'DISCHARGED', 'DISCHARGED_BREACH'))
+        OR (OLD.status = 'HALTED' AND NEW.status NOT IN ('HALTED', 'DISCHARGED_BREACH')) THEN
+        RAISE EXCEPTION 'bd_actions invalid status downgrade (% -> %) forbidden', OLD.status, NEW.status
+            USING ERRCODE = 'check_violation';
+    END IF;
     IF NEW.mandate_id IS DISTINCT FROM OLD.mandate_id
         OR NEW.semantic_fingerprint IS DISTINCT FROM OLD.semantic_fingerprint
         OR NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key
@@ -87,8 +94,8 @@ BEGIN
         RAISE EXCEPTION 'bd_actions immutable columns cannot be modified'
             USING ERRCODE = 'check_violation';
     END IF;
-    IF OLD.approval_json IS NOT NULL AND NEW.approval_json IS NULL THEN
-        RAISE EXCEPTION 'bd_actions approval_json cannot be erased'
+    IF OLD.approval_json IS NOT NULL AND NEW.approval_json IS DISTINCT FROM OLD.approval_json THEN
+        RAISE EXCEPTION 'bd_actions approval_json is immutable once recorded'
             USING ERRCODE = 'check_violation';
     END IF;
     IF OLD.actual_cost_minor IS NOT NULL AND NEW.actual_cost_minor IS DISTINCT FROM OLD.actual_cost_minor THEN

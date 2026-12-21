@@ -297,7 +297,12 @@ assert c1.json()["marking"]["p_committed"] == 400 and c1.json()["marking"]["p_ow
 r2 = _signed_post("/vass/reserve", {"cost_minor": 150, "slots": 2, "timestamp_utc": ts})
 assert r2.status_code == 200, r2.text
 
-chain_pre = httpx.get(f"{base_url}/vass/chain", timeout=5).json()
+# Unauthenticated /vass/chain MUST fail closed (401)
+assert httpx.get(f"{base_url}/vass/chain", timeout=5).status_code == 401
+chain_hdrs = sign_vass_request("GET", "/vass/chain", b"", signer=enf_kp, audience="storage-vass:storage.owner")
+chain_resp = httpx.get(f"{base_url}/vass/chain", headers=chain_hdrs, timeout=5)
+assert chain_resp.status_code == 200, chain_resp.text
+chain_pre = chain_resp.json()
 rogue_kp = PartyKeypair.generate("principal.root")
 forged_sig = sign_forgive_abort_request(
     step_no=len(chain_pre["receipts"]) + 1,
@@ -325,6 +330,7 @@ client = RemoteStorageChallengeClient(
     base_url,
     expected_owner_pub_hex=owner_pub,
     expected_principal_pub_hex=prin_pub,
+    caller_signer=enf_kp,
 )
 verdict = client.challenge_step("enforcer.prod", 2, [0, 2, 3])
 assert verdict.belnap_value == "RED" and verdict.winner == "PROVER", f"Unexpected verdict: {verdict}"
@@ -333,11 +339,13 @@ print(json.dumps(chain_pre))
 
 _VASS_POST_KILL_SCRIPT = """
 import json
+import os
 import secrets
 import sys
 import httpx
 
 sys.path.insert(0, "/app")
+from infra.services.key_custody import load_service_keypair
 from infra.services.storage_vass_service import RemoteStorageChallengeClient
 
 owner_pub = sys.argv[1]
@@ -346,6 +354,12 @@ expected_steps = int(sys.argv[3])
 expected_head = sys.argv[4]
 expected_marking = json.loads(sys.argv[5])
 base_url = "http://storage-vass:8000"
+
+enf_kp = load_service_keypair(
+    keyfile_path=os.environ["ENFORCER_KEYFILE_PATH"],
+    passphrase_file=os.environ.get("ENFORCER_KEY_PASSPHRASE_FILE"),
+    expected_party_id=os.environ.get("ENFORCER_ID", "enforcer.prod"),
+)
 
 h = httpx.get(f"{base_url}/health", timeout=5)
 assert h.status_code == 200
@@ -359,6 +373,7 @@ client = RemoteStorageChallengeClient(
     base_url,
     expected_owner_pub_hex=owner_pub,
     expected_principal_pub_hex=prin_pub,
+    caller_signer=enf_kp,
 )
 verdict = client.challenge_step("enforcer.prod", 2, [0, 1, 3], nonce=secrets.token_hex(16))
 assert verdict.belnap_value == "RED" and verdict.winner == "PROVER", f"Post-kill verdict failed: {verdict}"
@@ -447,7 +462,7 @@ def _verify_container_hardening(project: str) -> None:
         assert ro_probe.returncode != 0, f"{py_svc} allowed write to /app!"
 
 
-def _verify_postgres_triggers_and_roles(project: str, pg_password: str) -> None:
+def _verify_postgres_triggers_and_roles(project: str, pg_password: str, enforcer_db_password: str) -> None:
     pg_cid = _compose_container_id(project, "postgres")
     sql = """
 \\set ON_ERROR_STOP on
@@ -503,7 +518,7 @@ $$;
 
     enf_cid = _compose_container_id(project, "enforcer")
     # Verify enforcer_role LOGIN credential works directly against Postgres 16
-    role_dsn = f"postgresql://enforcer_role:{pg_password}@postgres:5432/bookkeeping_11d"
+    role_dsn = f"postgresql://enforcer_role:{enforcer_db_password}@postgres:5432/bookkeeping_11d"
     _run_cmd(
         [
             "docker",
@@ -646,11 +661,17 @@ def _verify_storage_vass_and_kill_chaos(
     assert json.loads(post_audit.stdout)["checkpoint_ok"] is True
 
     verify_signed = (
-        "import httpx, sys; "
+        "import os, httpx, sys; "
         "sys.path.insert(0, '/app'); "
-        "from infra.services.enforcer_service import _verify_signed_revocation_body; "
-        "r = httpx.get('http://enforcer:8000/mandates/missing-m/revoked?nonce=chaos123', timeout=3); "
-        "assert r.status_code == 404"
+        "from infra.services.key_custody import load_service_keypair; "
+        "from infra.services.request_auth import sign_http_request; "
+        "r_unauth = httpx.get('http://enforcer:8000/mandates/missing-m/revoked?nonce=chaos123', timeout=3); "
+        "assert r_unauth.status_code == 401, r_unauth.text; "
+        "tkp = load_service_keypair(keyfile_path=os.environ['TOOL_KEYFILE_PATH'], passphrase_file=os.environ['TOOL_KEY_PASSPHRASE_FILE']); "
+        "aud = f\"{os.environ.get('ENFORCER_ID', 'enforcer.prod')}:{os.environ.get('ENFORCER_TENANT_ID', 'booked-delegation-v1')}\"; "
+        "hdrs = sign_http_request('GET', '/mandates/missing-m/revoked?nonce=chaos123', b'', signer=tkp, audience=aud); "
+        "r = httpx.get('http://enforcer:8000/mandates/missing-m/revoked?nonce=chaos123', headers=hdrs, timeout=3); "
+        "assert r.status_code == 404, r.text"
     )
     _run_cmd(["docker", "exec", gw_cid, "python", "-c", verify_signed])
 
@@ -686,6 +707,9 @@ def _verify_storage_vass_and_kill_chaos(
 def main() -> int:
     project = f"eleven_11d_chaos_{secrets.token_hex(3)}"
     pg_password = secrets.token_urlsafe(18)
+    enforcer_db_password = secrets.token_urlsafe(18)
+    tool_db_password = secrets.token_urlsafe(18)
+    verifier_db_password = secrets.token_urlsafe(18)
     build_env: Dict[str, str] = {
         "ENFORCER_PUBLIC_KEY_HEX": "build-placeholder",
         "PINNED_GATE_PUBLIC_KEY_HEX": "build-placeholder",
@@ -694,6 +718,9 @@ def main() -> int:
         "STORAGE_OWNER_PUBLIC_KEY_HEX": "build-placeholder",
         "STORAGE_PRINCIPAL_PUBLIC_KEY_HEX": "build-placeholder",
         "POSTGRES_PASSWORD": pg_password,
+        "ENFORCER_DB_PASSWORD": enforcer_db_password,
+        "TOOL_DB_PASSWORD": tool_db_password,
+        "VERIFIER_DB_PASSWORD": verifier_db_password,
     }
     _run_cmd(["docker", "compose", "-p", project, "build"], env=build_env)
 
@@ -725,12 +752,15 @@ def main() -> int:
         "STORAGE_OWNER_PUBLIC_KEY_HEX": storage_kp.public_key_hex,
         "STORAGE_PRINCIPAL_PUBLIC_KEY_HEX": prin_kp.public_key_hex,
         "POSTGRES_PASSWORD": pg_password,
+        "ENFORCER_DB_PASSWORD": enforcer_db_password,
+        "TOOL_DB_PASSWORD": tool_db_password,
+        "VERIFIER_DB_PASSWORD": verifier_db_password,
     }
 
     try:
         _run_cmd(["docker", "compose", "-p", project, "up", "-d", "--wait"], env=compose_env)
         _verify_container_hardening(project)
-        _verify_postgres_triggers_and_roles(project, pg_password)
+        _verify_postgres_triggers_and_roles(project, pg_password, enforcer_db_password)
         _verify_network_isolation(project)
         _verify_storage_vass_and_kill_chaos(
             project,
