@@ -49,6 +49,8 @@ if str(HERE) not in sys.path:
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey, Ed25519PrivateKey
 
+from ed25519_strict import verify_ed25519_strict
+
 import ledger_v2 as lv2
 from ledger_v2 import (
     CANONICAL_AXES,
@@ -97,10 +99,10 @@ def verify_mandate_signature(
             return False
         if not isinstance(digest_sha256, str) or len(digest_sha256) != 64:
             return False
-        pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
-        pub.verify(sig_bytes, MANDATE_SIGNING_DOMAIN + digest_sha256.encode("ascii"))
-        return True
-    except (ValueError, InvalidSignature):
+        return verify_ed25519_strict(
+            pub_bytes, sig_bytes, MANDATE_SIGNING_DOMAIN + digest_sha256.encode("ascii")
+        )
+    except (ValueError, TypeError, InvalidSignature):
         return False
 
 
@@ -639,6 +641,31 @@ class FrancotropeBook(lv2.BookV2):
                 if existing is not None:
                     raise Rejected(f"Mandate '{mid}' is already revoked")
 
+                rev_dt = _parse_iso_utc(ts_rev)
+                if rev_dt < _parse_iso_utc(mandate.issued_at):
+                    raise Rejected(
+                        f"Backdated revocation refused: revoked_at_utc {ts_rev} precedes mandate '{mid}' issued_at {mandate.issued_at}"
+                    )
+                for row in cur.execute(
+                    """
+                    SELECT e.entry_id, e.canonical_json, m.delegation_chains_json
+                    FROM entries e
+                    JOIN entry_francotrope_meta m
+                      ON e.tenant_id = m.tenant_id AND e.entry_id = m.entry_id
+                    WHERE e.tenant_id=?
+                    """,
+                    (self.tenant_id,),
+                ).fetchall():
+                    chains_map = json.loads(row["delegation_chains_json"])
+                    used_mids = {m_item for chain in chains_map.values() for m_item in chain}
+                    if mid in used_mids:
+                        e_posted = json.loads(row["canonical_json"])["posted_at"]
+                        if _parse_iso_utc(e_posted) >= rev_dt:
+                            raise Rejected(
+                                f"Backdated revocation refused: mandate '{mid}' was already used by "
+                                f"entry '{row['entry_id']}' at {e_posted} >= {ts_rev}"
+                            )
+
                 rev_payload = _canonical_json_dumps(
                     {
                         "schema": NF11_SCHEMA_VERSION,
@@ -669,6 +696,49 @@ class FrancotropeBook(lv2.BookV2):
 
     # ---------------------------------------------- Delegated Validation & Posting
 
+    def _compute_mandate_cumulative_spend_in_tx(
+        self, cur: sqlite3.Cursor, mandate_id: str, *, exclude_entry_id: Optional[str] = None
+    ) -> int:
+        """Compute exact VASS-conserved cumulative spend already committed under `mandate_id`."""
+        ob_rows = {
+            str(r["obligation_entry_id"]): r
+            for r in cur.execute(
+                "SELECT obligation_entry_id, principal_minor, discharged_minor, discharge_history_json FROM obligations WHERE tenant_id=?",
+                (self.tenant_id,),
+            ).fetchall()
+        }
+        total = 0
+        for row in cur.execute(
+            """
+            SELECT e.entry_id, e.canonical_json, m.delegation_chains_json
+            FROM entries e
+            JOIN entry_francotrope_meta m
+              ON e.tenant_id = m.tenant_id AND e.entry_id = m.entry_id
+            WHERE e.tenant_id=?
+            """,
+            (self.tenant_id,),
+        ).fetchall():
+            if exclude_entry_id is not None and row["entry_id"] == exclude_entry_id:
+                continue
+            chains_map = json.loads(row["delegation_chains_json"])
+            used_mids = {m_item for chain in chains_map.values() for m_item in chain}
+            if mandate_id not in used_mids:
+                continue
+            doc = json.loads(row["canonical_json"])
+            forg = doc.get("forgiveness")
+            if forg == "owed":
+                ob = ob_rows.get(str(row["entry_id"]))
+                if ob is not None:
+                    rem = int(ob["principal_minor"]) - int(ob["discharged_minor"])
+                    hist = json.loads(ob["discharge_history_json"])
+                    settled_sum = sum(int(h["amount_minor"]) for h in hist if h.get("type") == "settled")
+                    total += rem + settled_sum
+                else:
+                    total += int(doc["amount_minor"])
+            elif forg == "settled" and doc.get("discharges") is None:
+                total += int(doc["amount_minor"])
+        return total
+
     def _resolve_delegated_signer_in_tx(
         self,
         cur: sqlite3.Cursor,
@@ -676,6 +746,8 @@ class FrancotropeBook(lv2.BookV2):
         touched_account: str,
         chain_ids: Tuple[str, ...],
         e: EntryV2,
+        *,
+        enforce_cumulative_cap: bool = True,
     ) -> str:
         """
         Verify a multi-hop `DelegationMandate` chain for `owner_party_id` on `e` and
@@ -742,7 +814,19 @@ class FrancotropeBook(lv2.BookV2):
                 raise Rejected(
                     f"Mandate '{mid}' ceiling exceeded: entry {e.amount_minor} > ceiling {mandate.max_amount_minor}"
                 )
-            if posted_dt < _parse_iso_utc(mandate.issued_at) or posted_dt > _parse_iso_utc(
+            creates_new_spend = (e.forgiveness == "owed") or (
+                e.forgiveness == "settled" and e.discharges is None
+            )
+            if enforce_cumulative_cap and creates_new_spend:
+                prior_spend = self._compute_mandate_cumulative_spend_in_tx(
+                    cur, mid, exclude_entry_id=e.entry_id
+                )
+                if prior_spend + e.amount_minor > mandate.max_amount_minor:
+                    raise Rejected(
+                        f"Mandate '{mid}' cumulative ceiling exceeded: prior {prior_spend} + "
+                        f"entry {e.amount_minor} > ceiling {mandate.max_amount_minor}"
+                    )
+            if posted_dt < _parse_iso_utc(mandate.issued_at) or posted_dt >= _parse_iso_utc(
                 mandate.expires_at
             ):
                 raise Rejected(
@@ -1151,6 +1235,49 @@ class FrancotropeBook(lv2.BookV2):
             }
 
             errors: List[str] = []
+            # Verify all mandat_revocations Ed25519 signatures and authorized revokers
+            for rev_row in cur.execute(
+                """
+                SELECT mandate_id, revoked_by_party_id, revoked_at_utc, reason_fr, revocation_signature_hex
+                FROM mandat_revocations WHERE tenant_id=?
+                """,
+                (self.tenant_id,),
+            ).fetchall():
+                mid = str(rev_row["mandate_id"])
+                revoker = str(rev_row["revoked_by_party_id"])
+                mandate = self._load_mandate_in_tx(cur, mid)
+                if mandate is None:
+                    errors.append(f"Orphan revocation for unknown mandate '{mid}'")
+                    continue
+                allowed_revokers = {mandate.mandant_party_id}
+                anc_id = mandate.parent_mandate_id
+                seen_anc = {mid}
+                while anc_id is not None and anc_id not in seen_anc:
+                    seen_anc.add(anc_id)
+                    anc = self._load_mandate_in_tx(cur, anc_id)
+                    if anc is None:
+                        break
+                    allowed_revokers.add(anc.mandant_party_id)
+                    anc_id = anc.parent_mandate_id
+                if revoker not in allowed_revokers:
+                    errors.append(f"Unauthorized revoker '{revoker}' on mandat_revocations['{mid}']")
+                rev_payload = _canonical_json_dumps(
+                    {
+                        "schema": NF11_SCHEMA_VERSION,
+                        "action": "REVOKE_MANDAT",
+                        "mandate_id": mid,
+                        "revoked_by": revoker,
+                        "revoked_at_utc": rev_row["revoked_at_utc"],
+                        "reason_fr": rev_row["reason_fr"],
+                    }
+                )
+                rev_digest = _sha256_hex(rev_payload)
+                pub = parties.get(revoker, "")
+                if not pub or not verify_mandate_signature(
+                    pub, rev_digest, str(rev_row["revocation_signature_hex"])
+                ):
+                    errors.append(f"Invalid Ed25519 revocation signature on mandate '{mid}' by '{revoker}'")
+
             entry_rows = cur.execute(
                 "SELECT * FROM entries WHERE tenant_id=? ORDER BY seq_no ASC",
                 (self.tenant_id,),
@@ -1207,6 +1334,7 @@ class FrancotropeBook(lv2.BookV2):
                                     needed_map[owner_id],
                                     tuple(del_chains[owner_id]),
                                     e,
+                                    enforce_cumulative_cap=False,
                                 )
                                 req_signers.add(term)
                             except Rejected as exc:
@@ -1268,6 +1396,24 @@ class FrancotropeBook(lv2.BookV2):
                 seen_entries[e.entry_id] = e
                 expected_seq = seq_no + 1
                 expected_prev = r["chain_hash"]
+
+            # Audit obligations SQLite table parity against full GENESIS replay
+            db_obs = {
+                str(r["obligation_entry_id"]): {
+                    "creditor_account": str(r["creditor_account"]),
+                    "debtor_account": str(r["debtor_account"]),
+                    "unit": str(r["unit"]),
+                    "principal_minor": int(r["principal_minor"]),
+                    "discharged_minor": int(r["discharged_minor"]),
+                    "status": str(r["status"]),
+                }
+                for r in cur.execute(
+                    "SELECT * FROM obligations WHERE tenant_id=?",
+                    (self.tenant_id,),
+                ).fetchall()
+            }
+            if db_obs != replayed_obs:
+                errors.append("Obligations table parity mismatch against replayed ledger entries")
 
             return VerificationReport(
                 ok=len(errors) == 0,

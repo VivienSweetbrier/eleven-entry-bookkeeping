@@ -17,7 +17,12 @@ import hashlib
 import json
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-import psycopg
+try:
+    import psycopg
+except ImportError:  # pragma: no cover - optional runtime dependency
+    psycopg = None  # type: ignore[assignment]
+
+_PG_INTEGRITY_ERROR = (psycopg.IntegrityError,) if psycopg is not None else ()
 
 
 DEFAULT_TENANT_ID = "booked-delegation-v1"
@@ -29,6 +34,7 @@ VALID_OBLIGATION_STATUSES = frozenset({"OPEN", "PARTIAL", "SETTLED", "FORGIVEN"}
 IMMUTABLE_TABLES: Tuple[str, ...] = (
     "entries",
     "bd_parties",
+    "bd_proposed_mandates",
     "bd_mandates",
     "bd_activations",
     "bd_revocations",
@@ -36,9 +42,11 @@ IMMUTABLE_TABLES: Tuple[str, ...] = (
     "bd_reviews",
     "bd_discharges",
     "bd_incidents",
+    "bd_gate_decisions",
     "bd_tool_bindings",
     "tool_consumed_leases",
     "tool_executions",
+    "tool_policy_attestations",
     "checkpoint_anchors",
 )
 
@@ -91,6 +99,25 @@ CONSUMED_LEASE_COLUMNS: Tuple[str, ...] = (
     "mandate_id",
     "tool_name",
     "consumed_at",
+)
+
+POLICY_ATTESTATION_COLUMNS: Tuple[str, ...] = (
+    "attest_seq",
+    "tenant_id",
+    "lease_id",
+    "action_id",
+    "mandate_id",
+    "tool_name",
+    "module_name",
+    "gate_code",
+    "gate_name",
+    "margin_q16",
+    "wasm_sha256",
+    "bundle_sha256",
+    "rea_evidence_id",
+    "graphify_source",
+    "decision_sha256",
+    "attested_at",
 )
 
 TRIGGER_COLUMNS: Tuple[str, ...] = (
@@ -162,8 +189,10 @@ def _row_col(row: Any, idx: int, key: str) -> Any:
     return row[idx]
 
 
-def open_serializable_connection(dsn: str) -> psycopg.Connection[Any]:
+def open_serializable_connection(dsn: str) -> Any:
     """Open a psycopg 3 connection with autocommit=False and SERIALIZABLE isolation."""
+    if psycopg is None:
+        raise RuntimeError("psycopg[binary] is required for live PostgreSQL connections")
     clean_dsn = _require_non_empty_str(dsn, "dsn")
     conn = psycopg.connect(clean_dsn, autocommit=False)
     conn.isolation_level = psycopg.IsolationLevel.SERIALIZABLE
@@ -705,7 +734,7 @@ class PostgresToolStore:
                         """,
                         (clean_tenant, clean_lease, clean_action, clean_mandate, clean_tool, clean_consumed),
                     )
-                except psycopg.IntegrityError as exc:
+                except _PG_INTEGRITY_ERROR as exc:
                     raise ValueError(
                         f"Duplicate lease_id rejected by PRIMARY KEY: {clean_lease}"
                     ) from exc
@@ -819,6 +848,84 @@ class PostgresToolStore:
                 )
                 rows = cur.fetchall()
         return [_row_to_dict(r, CONSUMED_LEASE_COLUMNS) for r in rows]
+
+    def record_policy_attestation(
+        self,
+        lease_id: str,
+        action_id: str,
+        mandate_id: str,
+        tool_name: str,
+        module_name: str,
+        gate_code: int,
+        gate_name: str,
+        margin_q16: int,
+        wasm_sha256: str,
+        bundle_sha256: str,
+        rea_evidence_id: str,
+        graphify_source: str,
+        decision_sha256: str,
+        attested_at: Any,
+        *,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record an append-only compiled Wasm policy attestation in `tool_policy_attestations`."""
+        clean_tenant = self.tenant_id if tenant_id is None else _require_non_empty_str(tenant_id, "tenant_id")
+        clean_gate = _require_exact_int(gate_code, "gate_code", min_value=0)
+        if isinstance(margin_q16, bool) or not isinstance(margin_q16, int):
+            raise ValueError(f"margin_q16 must be exact int (got {type(margin_q16).__name__})")
+        clean_attested = _validate_timestamp(attested_at, "attested_at")
+        vals = (
+            clean_tenant,
+            _require_non_empty_str(lease_id, "lease_id"),
+            _require_non_empty_str(action_id, "action_id"),
+            _require_non_empty_str(mandate_id, "mandate_id"),
+            _require_non_empty_str(tool_name, "tool_name"),
+            _require_non_empty_str(module_name, "module_name"),
+            clean_gate,
+            _require_non_empty_str(gate_name, "gate_name"),
+            margin_q16,
+            _require_non_empty_str(wasm_sha256, "wasm_sha256"),
+            _require_non_empty_str(bundle_sha256, "bundle_sha256"),
+            _require_non_empty_str(rea_evidence_id, "rea_evidence_id"),
+            _require_non_empty_str(graphify_source, "graphify_source"),
+            _require_non_empty_str(decision_sha256, "decision_sha256"),
+            clean_attested,
+        )
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO tool_policy_attestations (
+                        tenant_id, lease_id, action_id, mandate_id, tool_name, module_name,
+                        gate_code, gate_name, margin_q16, wasm_sha256, bundle_sha256,
+                        rea_evidence_id, graphify_source, decision_sha256, attested_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING attest_seq
+                    """,
+                    vals,
+                )
+                row = cur.fetchone()
+                attest_seq = None if row is None else int(_row_col(row, 0, "attest_seq"))
+        return dict(zip(POLICY_ATTESTATION_COLUMNS, (attest_seq,) + vals))
+
+    def list_policy_attestations(self, tenant_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """List all compiled Wasm policy attestations for a tenant."""
+        clean_tenant = self.tenant_id if tenant_id is None else _require_non_empty_str(tenant_id, "tenant_id")
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT attest_seq, tenant_id, lease_id, action_id, mandate_id, tool_name,
+                           module_name, gate_code, gate_name, margin_q16, wasm_sha256,
+                           bundle_sha256, rea_evidence_id, graphify_source, decision_sha256, attested_at
+                    FROM tool_policy_attestations
+                    WHERE tenant_id = %s
+                    ORDER BY attest_seq ASC
+                    """,
+                    (clean_tenant,),
+                )
+                rows = cur.fetchall()
+        return [_row_to_dict(r, POLICY_ATTESTATION_COLUMNS) for r in rows]
 
 
 class PostgresRecursiveLimitChecker:
@@ -1217,6 +1324,28 @@ def _mirror_outcome_tables_in_tx(
                 owed,
             ),
         )
+    for r in snap.get("bd_gate_decisions", ()):
+        cur.execute(
+            """
+            INSERT INTO bd_gate_decisions (
+                tenant_id, decision_id, action_id, mandate_id, reviewer_id,
+                gate_decision, payload_json, signature_hex, recorded_at, book_entry_id
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (tenant_id, decision_id) DO NOTHING
+            """,
+            (
+                tenant_id,
+                str(r["decision_id"]),
+                str(r["action_id"]),
+                str(r["mandate_id"]),
+                str(r["reviewer_id"]),
+                str(r["gate_decision"]),
+                str(r["payload_json"]),
+                str(r["signature_hex"]),
+                str(r["recorded_at"]),
+                str(r["book_entry_id"]),
+            ),
+        )
 
 
 def _snapshot_enforcer_sqlite(enforcer: Any) -> Dict[str, List[Dict[str, Any]]]:
@@ -1237,6 +1366,7 @@ def _snapshot_enforcer_sqlite(enforcer: Any) -> Dict[str, List[Dict[str, Any]]]:
         ("bd_reviews", "SELECT * FROM bd_reviews WHERE tenant_id=? ORDER BY review_id ASC"),
         ("bd_discharges", "SELECT * FROM bd_discharges WHERE tenant_id=? ORDER BY discharge_id ASC"),
         ("bd_incidents", "SELECT * FROM bd_incidents WHERE tenant_id=? ORDER BY incident_id ASC"),
+        ("bd_gate_decisions", "SELECT * FROM bd_gate_decisions WHERE tenant_id=? ORDER BY decision_id ASC"),
     )
     out: Dict[str, List[Dict[str, Any]]] = {}
     with enforcer.book._lock:

@@ -7,10 +7,12 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Tuple
 
-from fastapi.testclient import TestClient
-import httpx
 import pytest
-import yaml
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
+httpx = pytest.importorskip("httpx")
+yaml = pytest.importorskip("yaml")
 
 from .conftest import BOOK_DIR, make_action_proposal, make_delegation_fixture, sha256_text, utc_iso
 
@@ -178,8 +180,20 @@ def test_phase1_enforcer_revocation_oracle_fails_closed_on_missing_key_and_cross
                 "P1: make_http_revocation_checker(enforcer_public_key_hex=None) failed OPEN and accepted unsigned response!"
             )
 
-        # 3. Direct body verification must support & enforce expected_tenant_id (block cross-tenant replay)
-        resp = tc.get("/mandates/m-qa-root/revoked", params={"nonce": "n12345"})
+        # 3. Unauthenticated revocation oracle query must fail closed (401); authenticated query returns signed body
+        from infra.services.request_auth import sign_http_request
+
+        unauth_resp = tc.get("/mandates/m-qa-root/revoked", params={"nonce": "n12345"})
+        assert unauth_resp.status_code == 401
+        rev_headers = sign_http_request(
+            "GET",
+            "/mandates/m-qa-root/revoked?nonce=n12345",
+            b"",
+            signer=fx_a["enforcer_kp"],
+            timestamp_utc=utc_iso(fx_a["clock"]()),
+            audience="enf.a:tenant.a",
+        )
+        resp = tc.get("/mandates/m-qa-root/revoked", params={"nonce": "n12345"}, headers=rev_headers)
         assert resp.status_code == 200
         signed_body = resp.json()
         assert signed_body["tenant_id"] == "tenant.a"
@@ -336,7 +350,7 @@ def test_phase1_request_auth_binds_query_string_and_service_audience(tmp_path: P
         r_a = tc_a.post("/audit", headers=hdrs_no_aud)
         # Simulate separate OS container process memory between enforcer.alpha and enforcer.beta
         with request_auth._GLOBAL_NONCE_LOCK:
-            request_auth._GLOBAL_SEEN_NONCES.clear()
+            request_auth._GLOBAL_SEEN_NONCES_BY_BUCKET.clear()
         r_b = tc_b.post("/audit", headers=hdrs_no_aud)
         assert not (r_a.status_code == 200 and r_b.status_code == 200), (
             "P1: Cross-container replay! Audience-less signed POST /audit succeeded on BOTH "
@@ -357,7 +371,7 @@ def test_phase1_request_auth_binds_query_string_and_service_audience(tmp_path: P
         r_a2 = tc_a.post("/audit", headers=hdrs_aud)
         assert r_a2.status_code == 200
         with request_auth._GLOBAL_NONCE_LOCK:
-            request_auth._GLOBAL_SEEN_NONCES.clear()
+            request_auth._GLOBAL_SEEN_NONCES_BY_BUCKET.clear()
         r_b2 = tc_b.post("/audit", headers=hdrs_aud)
         assert r_b2.status_code in (401, 403)
 

@@ -17,6 +17,7 @@ from cathedral_11e_adapter import (  # noqa: E402
     CathedralElevenEntryLedger,
     ExternalCheckpointVerifier,
     sign_francotrope_draft,
+    sign_quota_update,
 )
 from ledger_v2 import PartyKeypair, Rejected  # noqa: E402
 from nf11_francotrope import DelegationMandate  # noqa: E402
@@ -36,7 +37,22 @@ def _setup_fixture():
     for kp in (principal, service, agent, rogue):
         led.book.register_party_public(kp)
     led.book.register_account("acct.hq.budget", principal.party_id)
-    led.set_account_spend_quota("acct.hq.budget", "CREDITS", 20_000)
+    q_ts = "2026-12-14T00:00:00Z"
+    led.set_account_spend_quota(
+        "acct.hq.budget",
+        "CREDITS",
+        20_000,
+        signed_by_party_id=principal.party_id,
+        quota_signature_hex=sign_quota_update(
+            principal,
+            tenant_id=led.book.tenant_id,
+            account_id="acct.hq.budget",
+            unit="CREDITS",
+            max_cumulative_minor=20_000,
+            set_at_utc=q_ts,
+        ),
+        set_at_utc=q_ts,
+    )
 
     led.book.register_definition(
         "policy.v1",

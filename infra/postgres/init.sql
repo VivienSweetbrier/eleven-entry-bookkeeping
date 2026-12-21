@@ -15,6 +15,90 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+CREATE OR REPLACE FUNCTION fn_guard_bd_meta_mutation()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'append-only table bd_meta: DELETE forbidden'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.meta_key = 'schema_version' AND NEW.meta_val IS DISTINCT FROM OLD.meta_val THEN
+        RAISE EXCEPTION 'bd_meta schema_version is immutable'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.meta_key = 'last_server_clock_utc' AND (NEW.meta_val::timestamptz < OLD.meta_val::timestamptz) THEN
+        RAISE EXCEPTION 'bd_meta monotonic clock rollback forbidden (% < %)', NEW.meta_val, OLD.meta_val
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION fn_guard_obligations_mutation()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'append-only table obligations: DELETE forbidden'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.status IN ('SETTLED', 'FORGIVEN') THEN
+        RAISE EXCEPTION 'obligations terminal row (%) cannot be modified', OLD.status
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF NEW.principal_minor IS DISTINCT FROM OLD.principal_minor THEN
+        RAISE EXCEPTION 'obligations principal_minor is immutable'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF NEW.discharged_minor < OLD.discharged_minor THEN
+        RAISE EXCEPTION 'obligations discharged_minor cannot regress'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION fn_guard_bd_actions_mutation()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'append-only table bd_actions: DELETE forbidden'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.status IN ('DISCHARGED', 'DISCHARGED_BREACH') THEN
+        RAISE EXCEPTION 'bd_actions terminal row (%) cannot be modified', OLD.status
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF NEW.mandate_id IS DISTINCT FROM OLD.mandate_id
+        OR NEW.semantic_fingerprint IS DISTINCT FROM OLD.semantic_fingerprint
+        OR NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key
+        OR NEW.lease_id IS DISTINCT FROM OLD.lease_id
+        OR NEW.tool_name IS DISTINCT FROM OLD.tool_name
+        OR NEW.proposed_action IS DISTINCT FROM OLD.proposed_action
+        OR NEW.counterparty IS DISTINCT FROM OLD.counterparty
+        OR NEW.parameters_hash IS DISTINCT FROM OLD.parameters_hash
+        OR NEW.artifact_hash IS DISTINCT FROM OLD.artifact_hash
+        OR NEW.estimated_cost_minor IS DISTINCT FROM OLD.estimated_cost_minor
+        OR NEW.unit IS DISTINCT FROM OLD.unit
+        OR NEW.leased_at IS DISTINCT FROM OLD.leased_at
+        OR NEW.lease_expires_at IS DISTINCT FROM OLD.lease_expires_at
+        OR NEW.owed_entry_id IS DISTINCT FROM OLD.owed_entry_id
+        OR NEW.owed_amount_minor IS DISTINCT FROM OLD.owed_amount_minor
+        OR NEW.token_json IS DISTINCT FROM OLD.token_json THEN
+        RAISE EXCEPTION 'bd_actions immutable columns cannot be modified'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.approval_json IS NOT NULL AND NEW.approval_json IS NULL THEN
+        RAISE EXCEPTION 'bd_actions approval_json cannot be erased'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.actual_cost_minor IS NOT NULL AND NEW.actual_cost_minor IS DISTINCT FROM OLD.actual_cost_minor THEN
+        RAISE EXCEPTION 'bd_actions actual_cost_minor cannot be overwritten once booked'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
 -- ---------------------------------------------------------------------------
 -- 1. Core BookV2 Double/Eleven-Entry Immutable Ledger
 -- ---------------------------------------------------------------------------
@@ -111,7 +195,7 @@ CREATE TABLE IF NOT EXISTS bd_revocations (
     tenant_id TEXT NOT NULL,
     revocation_id TEXT NOT NULL,
     mandate_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('revoked', 'suspended')),
+    kind TEXT NOT NULL CHECK (kind IN ('revoked', 'suspended', 'resumed')),
     payload_json TEXT NOT NULL,
     signature_hex TEXT NOT NULL,
     effective_at TIMESTAMPTZ NOT NULL,
@@ -145,7 +229,7 @@ CREATE TABLE IF NOT EXISTS bd_actions (
     approval_json TEXT,
     PRIMARY KEY (tenant_id, action_id),
     UNIQUE (tenant_id, semantic_fingerprint),
-    UNIQUE (tenant_id, idempotency_key),
+    UNIQUE (tenant_id, mandate_id, idempotency_key),
     UNIQUE (tenant_id, lease_id)
 );
 
@@ -206,6 +290,22 @@ CREATE TABLE IF NOT EXISTS bd_incidents (
     PRIMARY KEY (tenant_id, incident_id)
 );
 
+CREATE TABLE IF NOT EXISTS bd_gate_decisions (
+    tenant_id TEXT NOT NULL,
+    decision_id TEXT NOT NULL,
+    action_id TEXT NOT NULL,
+    mandate_id TEXT NOT NULL,
+    reviewer_id TEXT NOT NULL,
+    gate_decision TEXT NOT NULL CHECK (gate_decision IN ('pause', 'veto', 'escalate')),
+    payload_json TEXT NOT NULL,
+    signature_hex TEXT NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL,
+    book_entry_id TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, decision_id),
+    FOREIGN KEY (tenant_id, mandate_id) REFERENCES bd_mandates(tenant_id, mandate_id),
+    FOREIGN KEY (tenant_id, book_entry_id) REFERENCES entries(tenant_id, entry_id)
+);
+
 CREATE TABLE IF NOT EXISTS bd_tool_bindings (
     tenant_id TEXT NOT NULL,
     tool_name TEXT NOT NULL,
@@ -247,6 +347,25 @@ CREATE TABLE IF NOT EXISTS tool_executions (
     executed_at TIMESTAMPTZ NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tool_policy_attestations (
+    attest_seq BIGSERIAL PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'booked-delegation-v1',
+    lease_id TEXT NOT NULL UNIQUE,
+    action_id TEXT NOT NULL,
+    mandate_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    module_name TEXT NOT NULL,
+    gate_code INTEGER NOT NULL,
+    gate_name TEXT NOT NULL,
+    margin_q16 BIGINT NOT NULL,
+    wasm_sha256 TEXT NOT NULL,
+    bundle_sha256 TEXT NOT NULL,
+    rea_evidence_id TEXT NOT NULL,
+    graphify_source TEXT NOT NULL,
+    decision_sha256 TEXT NOT NULL,
+    attested_at TIMESTAMPTZ NOT NULL
+);
+
 -- ---------------------------------------------------------------------------
 -- 4. ExternalCheckpointVerifier Anti-Rollback Table
 -- ---------------------------------------------------------------------------
@@ -275,12 +394,14 @@ CREATE TRIGGER entries_no_mut BEFORE UPDATE OR DELETE ON entries
     FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
 
 DROP TRIGGER IF EXISTS obligations_no_del ON obligations;
-CREATE TRIGGER obligations_no_del BEFORE DELETE ON obligations
-    FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
+DROP TRIGGER IF EXISTS obligations_guard_mut ON obligations;
+CREATE TRIGGER obligations_guard_mut BEFORE UPDATE OR DELETE ON obligations
+    FOR EACH ROW EXECUTE FUNCTION fn_guard_obligations_mutation();
 
 DROP TRIGGER IF EXISTS bd_meta_no_del ON bd_meta;
-CREATE TRIGGER bd_meta_no_del BEFORE DELETE ON bd_meta
-    FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
+DROP TRIGGER IF EXISTS bd_meta_guard_mut ON bd_meta;
+CREATE TRIGGER bd_meta_guard_mut BEFORE UPDATE OR DELETE ON bd_meta
+    FOR EACH ROW EXECUTE FUNCTION fn_guard_bd_meta_mutation();
 
 DROP TRIGGER IF EXISTS bd_parties_no_mut ON bd_parties;
 CREATE TRIGGER bd_parties_no_mut BEFORE UPDATE OR DELETE ON bd_parties
@@ -303,8 +424,9 @@ CREATE TRIGGER bd_revocations_no_mut BEFORE UPDATE OR DELETE ON bd_revocations
     FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
 
 DROP TRIGGER IF EXISTS bd_actions_no_del ON bd_actions;
-CREATE TRIGGER bd_actions_no_del BEFORE DELETE ON bd_actions
-    FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
+DROP TRIGGER IF EXISTS bd_actions_guard_mut ON bd_actions;
+CREATE TRIGGER bd_actions_guard_mut BEFORE UPDATE OR DELETE ON bd_actions
+    FOR EACH ROW EXECUTE FUNCTION fn_guard_bd_actions_mutation();
 
 DROP TRIGGER IF EXISTS bd_receipts_no_mut ON bd_receipts;
 CREATE TRIGGER bd_receipts_no_mut BEFORE UPDATE OR DELETE ON bd_receipts
@@ -322,6 +444,10 @@ DROP TRIGGER IF EXISTS bd_incidents_no_mut ON bd_incidents;
 CREATE TRIGGER bd_incidents_no_mut BEFORE UPDATE OR DELETE ON bd_incidents
     FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
 
+DROP TRIGGER IF EXISTS bd_gate_decisions_no_mut ON bd_gate_decisions;
+CREATE TRIGGER bd_gate_decisions_no_mut BEFORE UPDATE OR DELETE ON bd_gate_decisions
+    FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
+
 DROP TRIGGER IF EXISTS bd_tool_bindings_no_mut ON bd_tool_bindings;
 CREATE TRIGGER bd_tool_bindings_no_mut BEFORE UPDATE OR DELETE ON bd_tool_bindings
     FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
@@ -336,6 +462,10 @@ CREATE TRIGGER tool_consumed_leases_no_mut BEFORE UPDATE OR DELETE ON tool_consu
 
 DROP TRIGGER IF EXISTS tool_executions_no_mut ON tool_executions;
 CREATE TRIGGER tool_executions_no_mut BEFORE UPDATE OR DELETE ON tool_executions
+    FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
+
+DROP TRIGGER IF EXISTS tool_policy_attestations_no_mut ON tool_policy_attestations;
+CREATE TRIGGER tool_policy_attestations_no_mut BEFORE UPDATE OR DELETE ON tool_policy_attestations
     FOR EACH ROW EXECUTE FUNCTION fn_forbid_mutation();
 
 DROP TRIGGER IF EXISTS checkpoint_anchors_no_mut ON checkpoint_anchors;
@@ -360,6 +490,7 @@ CREATE INDEX IF NOT EXISTS idx_bd_incidents_action ON bd_incidents(tenant_id, ac
 CREATE INDEX IF NOT EXISTS idx_tool_consumed_leases_tenant_mandate ON tool_consumed_leases(tenant_id, mandate_id, consumed_at);
 CREATE INDEX IF NOT EXISTS idx_tool_consumed_leases_action ON tool_consumed_leases(tenant_id, action_id);
 CREATE INDEX IF NOT EXISTS idx_tool_executions_tenant_mandate ON tool_executions(tenant_id, mandate_id, executed_at);
+CREATE INDEX IF NOT EXISTS idx_tool_policy_attestations_tenant_mandate ON tool_policy_attestations(tenant_id, mandate_id, attested_at);
 CREATE INDEX IF NOT EXISTS idx_checkpoint_tenant_seq ON checkpoint_anchors(tenant_id, seq_no DESC);
 
 -- ---------------------------------------------------------------------------
@@ -397,11 +528,12 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO enforcer_role, tool_role, verifier_role;
 
 GRANT SELECT, INSERT ON entries, bd_parties, bd_proposed_mandates, bd_mandates, bd_activations, bd_revocations,
-    bd_receipts, bd_reviews, bd_discharges, bd_incidents, bd_tool_bindings TO enforcer_role;
+    bd_receipts, bd_reviews, bd_discharges, bd_incidents, bd_gate_decisions, bd_tool_bindings TO enforcer_role;
 GRANT SELECT, INSERT, UPDATE ON obligations, bd_meta, bd_actions TO enforcer_role;
+GRANT SELECT ON tool_consumed_leases, tool_executions, tool_policy_attestations TO enforcer_role;
 
 GRANT SELECT, INSERT, UPDATE ON tool_meta TO tool_role;
-GRANT SELECT, INSERT ON tool_consumed_leases, tool_executions TO tool_role;
-GRANT USAGE, SELECT ON SEQUENCE tool_executions_exec_seq_seq TO tool_role;
+GRANT SELECT, INSERT ON tool_consumed_leases, tool_executions, tool_policy_attestations TO tool_role;
+GRANT USAGE, SELECT ON SEQUENCE tool_executions_exec_seq_seq, tool_policy_attestations_attest_seq_seq TO tool_role;
 
 GRANT SELECT, INSERT ON checkpoint_anchors TO verifier_role;

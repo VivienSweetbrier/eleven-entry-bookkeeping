@@ -13,6 +13,7 @@ Combines:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 from pathlib import Path
 import re
@@ -60,6 +61,11 @@ def _require_hex64(val: Any, field_name: str) -> str:
     if not isinstance(val, str) or not _HEX64_RE.fullmatch(val):
         raise Rejected(f"{field_name} must be 64 lowercase hex characters")
     return val
+
+
+def _parse_iso_utc(ts: str) -> datetime:
+    norm = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
+    return datetime.fromisoformat(norm)
 
 
 def _hash_merkle_leaf(index: int, block_bytes: bytes) -> bytes:
@@ -238,6 +244,8 @@ class CausalOwnedStorageVASS:
         }
         self.receipts: List[CausalVassReceipt] = []
         self.head_causal_hash: str = GENESIS_CAUSAL_HASH
+        self._last_timestamp_dt: Optional[datetime] = None
+        self._committed_slots: int = 0
 
     def _apply_and_sign_step(
         self,
@@ -250,6 +258,11 @@ class CausalOwnedStorageVASS:
         block_count: Optional[int] = None,
     ) -> CausalVassReceipt:
         ts_clean = _validate_iso8601_aware(timestamp_utc, "timestamp_utc")
+        ts_dt = _parse_iso_utc(ts_clean)
+        if self._last_timestamp_dt is not None and ts_dt < self._last_timestamp_dt:
+            raise Rejected(
+                f"Non-monotonic VASS timestamp on {transition_kind}: {ts_clean} < {self.receipts[-1].timestamp_utc}"
+            )
         nxt = {p: self.marking[p] + delta[p] for p in COS_PLACES}
         if not _check_conservation_invariants(nxt, self.q_max, self.b_max):
             raise LimitExceededError(f"VASS marking or invariant violation on {transition_kind}: {nxt}")
@@ -282,6 +295,9 @@ class CausalOwnedStorageVASS:
         )
         self.marking = nxt
         self.head_causal_hash = c_hash
+        self._last_timestamp_dt = ts_dt
+        if transition_kind == "COMMIT_OWNED_SLAB" and block_count is not None:
+            self._committed_slots += block_count
         self.receipts.append(rec)
         return rec
 
@@ -326,6 +342,11 @@ class CausalOwnedStorageVASS:
         cnt = _require_exact_pos_int(block_count, "block_count")
         if actor_signer.party_id != self.owner_id:
             raise AuthorityViolationError(f"Only owner '{self.owner_id}' may commit owned slab")
+        uncommitted_slots = self.marking["p_blocks_owned"] - self._committed_slots
+        if cnt > self.b_max or cnt > uncommitted_slots:
+            raise LimitExceededError(
+                f"Committed block_count ({cnt}) exceeds uncommitted owned slots ({uncommitted_slots}) or b_max ({self.b_max})"
+            )
         delta = {
             "p_quota": 0,
             "p_owed": -cost,
@@ -356,6 +377,12 @@ class CausalOwnedStorageVASS:
         if principal_signer.party_id != self.principal_id:
             raise AuthorityViolationError(
                 f"Only principal '{self.principal_id}' may forgive abort; '{principal_signer.party_id}' refused"
+            )
+        uncommitted_slots = self.marking["p_blocks_owned"] - self._committed_slots
+        if sl > uncommitted_slots:
+            raise LimitExceededError(
+                f"forgive_abort cannot release {sl} slots when only {uncommitted_slots} uncommitted slots exist "
+                f"({self._committed_slots} committed slots protected)"
             )
         delta = {
             "p_quota": cost,
@@ -391,19 +418,122 @@ def _select_step_pubkey(
     return pub
 
 
+def _validate_reserve_delta(rec: CausalVassReceipt, d_map: Dict[str, int]) -> Optional[str]:
+    cost = -d_map.get("p_quota", 0)
+    slots = d_map.get("p_blocks_owned", 0)
+    expected = {
+        "p_quota": -cost,
+        "p_owed": cost,
+        "p_committed": 0,
+        "p_forgiven": 0,
+        "p_blocks_free": -slots,
+        "p_blocks_owned": slots,
+    }
+    if cost <= 0 or slots <= 0 or d_map != expected or rec.slab_root_sha256 is not None or rec.block_count is not None:
+        return f"invalid RESERVE_STORAGE transition delta at step {rec.step_no}"
+    return None
+
+
+def _validate_commit_delta(
+    rec: CausalVassReceipt,
+    d_map: Dict[str, int],
+    cur_marking: Dict[str, int],
+    committed_slots: int,
+    b_max: int,
+) -> Tuple[Optional[str], int]:
+    cost = d_map.get("p_committed", 0)
+    expected = {
+        "p_quota": 0,
+        "p_owed": -cost,
+        "p_committed": cost,
+        "p_forgiven": 0,
+        "p_blocks_free": 0,
+        "p_blocks_owned": 0,
+    }
+    uncommitted = cur_marking["p_blocks_owned"] - committed_slots
+    valid_meta = (
+        isinstance(rec.slab_root_sha256, str)
+        and bool(_HEX64_RE.fullmatch(rec.slab_root_sha256))
+        and type(rec.block_count) is int
+        and 1 <= rec.block_count <= min(b_max, uncommitted)
+    )
+    if cost <= 0 or d_map != expected or not valid_meta:
+        return f"invalid COMMIT_OWNED_SLAB transition delta or block_count at step {rec.step_no}", committed_slots
+    assert rec.block_count is not None
+    return None, committed_slots + rec.block_count
+
+
+def _validate_forgive_delta(
+    rec: CausalVassReceipt,
+    d_map: Dict[str, int],
+    cur_marking: Dict[str, int],
+    committed_slots: int,
+) -> Optional[str]:
+    cost = d_map.get("p_quota", 0)
+    slots = d_map.get("p_blocks_free", 0)
+    expected = {
+        "p_quota": cost,
+        "p_owed": -cost,
+        "p_committed": 0,
+        "p_forgiven": cost,
+        "p_blocks_free": slots,
+        "p_blocks_owned": -slots,
+    }
+    uncommitted = cur_marking["p_blocks_owned"] - committed_slots
+    if (
+        cost <= 0
+        or slots <= 0
+        or slots > uncommitted
+        or d_map != expected
+        or rec.slab_root_sha256 is not None
+        or rec.block_count is not None
+    ):
+        return f"invalid FORGIVE_ABORT transition delta or committed-slot wipe at step {rec.step_no}"
+    return None
+
+
+def _validate_transition_semantics(
+    rec: CausalVassReceipt,
+    d_map: Dict[str, int],
+    cur_marking: Dict[str, int],
+    committed_slots: int,
+    b_max: int,
+) -> Tuple[Optional[str], int]:
+    if rec.transition_kind == "RESERVE_STORAGE":
+        return _validate_reserve_delta(rec, d_map), committed_slots
+    if rec.transition_kind == "COMMIT_OWNED_SLAB":
+        return _validate_commit_delta(rec, d_map, cur_marking, committed_slots, b_max)
+    if rec.transition_kind == "FORGIVE_ABORT":
+        return _validate_forgive_delta(rec, d_map, cur_marking, committed_slots), committed_slots
+    return f"unknown transition_kind {rec.transition_kind!r} at step {rec.step_no}", committed_slots
+
+
+def _check_step_monotonic_ts(ts_str: str, last_ts_dt: Optional[datetime], step_no: int) -> Tuple[Optional[str], Optional[datetime]]:
+    try:
+        ts_clean = _validate_iso8601_aware(ts_str, "timestamp_utc")
+        ts_dt = _parse_iso_utc(ts_clean)
+    except Exception:
+        return f"invalid timestamp_utc at step {step_no}", last_ts_dt
+    if last_ts_dt is not None and ts_dt < last_ts_dt:
+        return f"non-monotonic timestamp_utc regression at step {step_no}", ts_dt
+    return None, ts_dt
+
+
 def _verify_single_receipt_step(
     rec: CausalVassReceipt,
     *,
     expected_step: int,
     expected_prev_hash: str,
     cur_marking: Dict[str, int],
+    committed_slots: int,
+    last_ts_dt: Optional[datetime],
     q_max: int,
     b_max: int,
     owner_id: Optional[str],
     principal_id: Optional[str],
     owner_pub_hex: str,
     principal_pub_hex: str,
-) -> Tuple[Optional[str], Dict[str, int]]:
+) -> Tuple[Optional[str], Dict[str, int], int, Optional[datetime]]:
     d_map = rec.delta_dict()
     m_map = rec.marking_dict()
     nxt_expected = {p: cur_marking[p] + int(d_map.get(p, 0)) for p in COS_PLACES}
@@ -426,6 +556,8 @@ def _verify_single_receipt_step(
         owner_pub_hex=owner_pub_hex,
         principal_pub_hex=principal_pub_hex,
     )
+    ts_err, nxt_ts_dt = _check_step_monotonic_ts(rec.timestamp_utc, last_ts_dt, rec.step_no)
+    sem_err, nxt_committed_slots = _validate_transition_semantics(rec, d_map, cur_marking, committed_slots, b_max)
     err: Optional[str] = None
     if rec.step_no != expected_step:
         err = f"step_no mismatch at {rec.step_no} != {expected_step}"
@@ -433,11 +565,15 @@ def _verify_single_receipt_step(
         err = f"causal link broken at step {rec.step_no}"
     elif recomp_hash != rec.causal_hash:
         err = f"causal_hash mismatch at step {rec.step_no}"
+    elif ts_err is not None:
+        err = ts_err
+    elif sem_err is not None:
+        err = sem_err
     elif m_map != nxt_expected or not _check_conservation_invariants(m_map, q_max, b_max):
         err = f"VASS invariant failure at step {rec.step_no}"
     elif pub is None or not verify_domain_digest(pub, COS_VASS_STEP_DOMAIN, rec.causal_hash, rec.signature_hex):
         err = f"invalid Ed25519 transition signature at step {rec.step_no}"
-    return err, nxt_expected
+    return err, nxt_expected, nxt_committed_slots, nxt_ts_dt
 
 
 def verify_causal_chain(
@@ -460,13 +596,17 @@ def verify_causal_chain(
         "p_blocks_owned": 0,
     }
     prev_hash = GENESIS_CAUSAL_HASH
+    committed_slots = 0
+    last_ts_dt: Optional[datetime] = None
     errors: List[str] = []
     for idx, rec in enumerate(receipts, 1):
-        err, nxt = _verify_single_receipt_step(
+        err, nxt, committed_slots, last_ts_dt = _verify_single_receipt_step(
             rec,
             expected_step=idx,
             expected_prev_hash=prev_hash,
             cur_marking=cur_marking,
+            committed_slots=committed_slots,
+            last_ts_dt=last_ts_dt,
             q_max=q_max,
             b_max=b_max,
             owner_id=owner_id,

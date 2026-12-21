@@ -43,6 +43,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
+from ed25519_strict import (
+    validate_ed25519_public_key_bytes,
+    verify_ed25519_strict,
+)
+
 
 SCHEMA_VERSION = "sweetbrier.11d.v2"
 BACKUP_SCHEMA_VERSION = "sweetbrier.keybackup.v2"
@@ -144,10 +149,17 @@ def _require_non_empty_str(val: Any, field_name: str) -> str:
     return val.strip()
 
 
+MAX_INT64_MINOR: int = (1 << 63) - 1
+
+
 def _require_pos_int_minor(val: Any, field_name: str) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
         raise Rejected(
             f"{field_name} must be a strictly positive integer in minor units (got {val!r})"
+        )
+    if val > MAX_INT64_MINOR:
+        raise Rejected(
+            f"{field_name} exceeds signed 64-bit integer maximum ({MAX_INT64_MINOR}), got {val!r}"
         )
     return val
 
@@ -271,10 +283,10 @@ def verify_ed25519_receipt_signature(
             return False
         if not isinstance(receipt_sha256, str) or len(receipt_sha256) != 64:
             return False
-        pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
-        pub.verify(sig_bytes, SIGNING_DOMAIN + receipt_sha256.encode("ascii"))
-        return True
-    except (ValueError, InvalidSignature):
+        return verify_ed25519_strict(
+            pub_bytes, sig_bytes, SIGNING_DOMAIN + receipt_sha256.encode("ascii")
+        )
+    except (ValueError, TypeError, InvalidSignature):
         return False
 
 
@@ -756,7 +768,7 @@ class BookV2:
         pub_hex = _require_non_empty_str(public_key_hex, "public_key_hex").lower()
         try:
             pub_bytes = bytes.fromhex(pub_hex)
-            Ed25519PublicKey.from_public_bytes(pub_bytes)
+            validate_ed25519_public_key_bytes(pub_bytes)
         except Exception as exc:
             raise Rejected(f"Invalid Ed25519 public key for party '{pid}'") from exc
         if len(pub_bytes) != 32:

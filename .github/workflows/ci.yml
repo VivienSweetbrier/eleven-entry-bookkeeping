@@ -1,0 +1,64 @@
+name: Eleven-Entry Bookkeeping CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install package and public sofia-auditor CI gate
+        run: |
+          pip install -e ".[infra,dev]"
+          pip install git+https://github.com/VivienSweetbrier/sofia-auditor.git
+
+      - name: SOFIA structural check (0 K4, 0 OMEGA) on core 11D gates
+        run: |
+          set -e
+          : > sofia-report.md
+          for f in \
+            compiled_policy_gate.py \
+            booked_delegation.py \
+            ed25519_strict.py \
+            ledger_v2.py \
+            cathedral_11e_adapter.py \
+            infra/services/enforcer_service.py \
+            infra/services/tool_gateway_service.py; do
+            sofia check "$f" --write-md sofia-one.md
+            cat sofia-one.md >> sofia-report.md
+          done
+          rm -f sofia-one.md
+          cat sofia-report.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Run live enforcement demos
+        run: |
+          python demo_booked_delegation.py
+          python demo_cathedral_11e.py
+
+      - name: Run standalone 11D, Ed25519, Cathedral, VASS, and compiled Wasm policy-gate tests
+        run: |
+          python -m pytest -v \
+            tests/test_booked_delegation.py \
+            tests/test_ed25519_strict_subgroup.py \
+            tests/test_cathedral_11e_adapter.py \
+            tests/test_cathedral_vass_joint.py \
+            tests/test_causal_owned_storage_vass.py \
+            tests/test_infra_key_custody_and_signed_oracle.py \
+            tests/test_split_process_enforcer_and_pg_mirror.py \
+            tests/test_storage_vass_service.py \
+            tests/test_pq_custody.py \
+            tests/test_pass2_hardening_regressions.py \
+            tests/stack_hostile_qa/test_phase9_compiled_wasm_policy_gate.py

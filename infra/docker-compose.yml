@@ -16,6 +16,9 @@ services:
       POSTGRES_DB: bookkeeping_11d
       POSTGRES_USER: pgadmin
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      ENFORCER_DB_PASSWORD: ${ENFORCER_DB_PASSWORD:?ENFORCER_DB_PASSWORD must be set}
+      TOOL_DB_PASSWORD: ${TOOL_DB_PASSWORD:?TOOL_DB_PASSWORD must be set}
+      VERIFIER_DB_PASSWORD: ${VERIFIER_DB_PASSWORD:?VERIFIER_DB_PASSWORD must be set}
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./postgres/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
@@ -49,6 +52,8 @@ services:
       - no-new-privileges:true
     environment:
       CHECKPOINT_DB_PATH: /data/checkpoint/checkpoints.db
+      CHECKPOINT_DATABASE_URL: ${CHECKPOINT_DATABASE_URL:-}
+      ENFORCER_TENANT_ID: ${ENFORCER_TENANT_ID:-booked-delegation-v1}
       PINNED_GATE_PUBLIC_KEY_HEX: ${PINNED_GATE_PUBLIC_KEY_HEX:?PINNED_GATE_PUBLIC_KEY_HEX must be set}
       PINNED_GATE_PUBKEY_SHA256: ${PINNED_GATE_PUBKEY_SHA256:?PINNED_GATE_PUBKEY_SHA256 must be set}
     command:
@@ -90,12 +95,16 @@ services:
       - no-new-privileges:true
     environment:
       ENFORCER_ID: enforcer.prod
+      ENFORCER_TENANT_ID: ${ENFORCER_TENANT_ID:-booked-delegation-v1}
       ENFORCER_DB_PATH: /data/enforcer/delegation.db
       ENFORCER_KEYFILE_PATH: /run/secrets/enforcer.key.json
       ENFORCER_KEY_PASSPHRASE_FILE: /run/secrets/enforcer.passphrase
       ENFORCER_PUBLIC_KEY_HEX: ${ENFORCER_PUBLIC_KEY_HEX:?ENFORCER_PUBLIC_KEY_HEX must be set}
       CHECKPOINT_VERIFIER_URL: http://checkpoint-verifier:8000
-      DATABASE_URL: postgresql://enforcer_role:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/bookkeeping_11d
+      TOOL_GATEWAY_URL: http://tool-gateway:8000
+      STORAGE_VASS_URL: http://storage-vass:8000
+      POLICY_GATE_MODE: ${POLICY_GATE_MODE:-queue}
+      DATABASE_URL: postgresql://enforcer_role:${ENFORCER_DB_PASSWORD:?ENFORCER_DB_PASSWORD must be set}@postgres:5432/bookkeeping_11d
     command:
       - uvicorn
       - infra.services.asgi_entrypoints:build_enforcer_asgi
@@ -146,12 +155,15 @@ services:
       TOOL_NAME: payment.wire
       TOOL_PARTY_ID: tool.gateway
       TOOL_DB_PATH: /data/tool/tool.db
+      TOOL_DATABASE_URL: ${TOOL_DATABASE_URL:-}
       TOOL_KEYFILE_PATH: /run/secrets/tool.key.json
       TOOL_KEY_PASSPHRASE_FILE: /run/secrets/tool.passphrase
       TOOL_PUBLIC_KEY_HEX: ${TOOL_PUBLIC_KEY_HEX:?TOOL_PUBLIC_KEY_HEX must be set}
       ENFORCER_ID: enforcer.prod
+      ENFORCER_TENANT_ID: ${ENFORCER_TENANT_ID:-booked-delegation-v1}
       ENFORCER_URL: http://enforcer:8000
       ENFORCER_PUBLIC_KEY_HEX: ${ENFORCER_PUBLIC_KEY_HEX:?ENFORCER_PUBLIC_KEY_HEX must be set}
+      POLICY_GATE_MODE: ${POLICY_GATE_MODE:-queue}
     command:
       - uvicorn
       - infra.services.asgi_entrypoints:build_tool_gateway_asgi

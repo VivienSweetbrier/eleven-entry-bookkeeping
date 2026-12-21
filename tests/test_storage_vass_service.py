@@ -20,9 +20,11 @@ import sqlite3
 import sys
 from typing import Any, Dict
 
-from fastapi.testclient import TestClient
-import httpx
 import pytest
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
+httpx = pytest.importorskip("httpx")
 
 _TESTS_DIR = Path(__file__).resolve().parent
 _BOOK_DIR = _TESTS_DIR.parent
@@ -33,7 +35,10 @@ for _p in (str(_BOOK_DIR), str(_LUDICS_DIR)):
         sys.path.insert(0, _p)
 
 from booked_delegation import AuthorityViolationError  # noqa: E402
-from code_unfucker import audit_source  # noqa: E402
+try:
+    from code_unfucker import audit_source  # noqa: E402
+except ImportError:
+    audit_source = None  # type: ignore[assignment]
 from infra.services.storage_vass_service import (  # noqa: E402
     PersistentCausalStorageVASS,
     RemoteStorageChallengeClient,
@@ -46,6 +51,17 @@ from ledger_v2 import PartyKeypair  # noqa: E402
 
 def _b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
+
+
+def _signed_vass_get(
+    client: TestClient,
+    path: str,
+    signer: PartyKeypair,
+    *,
+    audience: str = "storage-vass:storage.owner",
+) -> Any:
+    hdrs = sign_vass_request("GET", path, b"", signer=signer, audience=audience)
+    return client.get(path, headers=hdrs)
 
 
 def _signed_vass_post(
@@ -132,7 +148,15 @@ def test_1_full_lifecycle_reserve_commit_challenge_and_wal_pragmas(tmp_path: Pat
         assert com_resp.json()["marking"]["p_committed"] == 300
         assert com_resp.json()["marking"]["p_owed"] == 0
 
-        chain_resp = client.get("/vass/chain")
+        assert client.get("/vass/chain").status_code == 401
+        assert (
+            client.post(
+                "/vass/challenge",
+                json={"verifier_id": "a", "target_step_no": 2, "block_indices": [0], "nonce": "n1"},
+            ).status_code
+            == 401
+        )
+        chain_resp = _signed_vass_get(client, "/vass/chain", prin_kp)
         assert chain_resp.status_code == 200
         chain_data = chain_resp.json()
         assert chain_data["verify_report"]["ok"] is True
@@ -144,6 +168,7 @@ def test_1_full_lifecycle_reserve_commit_challenge_and_wal_pragmas(tmp_path: Pat
             "http://testserver",
             expected_owner_pub_hex=owner_kp.public_key_hex,
             expected_principal_pub_hex=prin_kp.public_key_hex,
+            caller_signer=prin_kp,
             http_client=client,
         )
         verdict = verifier_client.challenge_step("auditor.1", 2, [0, 2, 4])
@@ -178,6 +203,7 @@ def test_2_crash_reload_from_sqlite_wal_preserves_state_and_proofs(tmp_path: Pat
             "http://testserver",
             expected_owner_pub_hex=owner_kp.public_key_hex,
             expected_principal_pub_hex=prin_kp.public_key_hex,
+            caller_signer=prin_kp,
             http_client=http2,
         )
         verdict = remote.challenge_step("auditor.reload", 2, [1, 3])
@@ -186,7 +212,7 @@ def test_2_crash_reload_from_sqlite_wal_preserves_state_and_proofs(tmp_path: Pat
 
         # Additional reserve + principal-signed forgive persists across a second reload
         assert _signed_vass_post(http2, "/vass/reserve", {"cost_minor": 100, "slots": 2, "timestamp_utc": ts}, owner_kp).status_code == 200
-        chain = http2.get("/vass/chain").json()
+        chain = _signed_vass_get(http2, "/vass/chain", prin_kp).json()
         sig = sign_forgive_abort_request(
             step_no=len(chain["receipts"]) + 1,
             prev_causal_hash=chain["head_causal_hash"],
@@ -255,7 +281,7 @@ def test_3_principal_only_forgive_rejects_owner_forged_and_replayed_sigs_403(tmp
         client = TestClient(app)
         assert _signed_vass_post(client, "/vass/reserve", {"cost_minor": 200, "slots": 3, "timestamp_utc": ts}, owner_kp).status_code == 200
 
-        chain1 = client.get("/vass/chain").json()
+        chain1 = _signed_vass_get(client, "/vass/chain", prin_kp).json()
         # Owner self-forgive (both actor_id=owner and forged actor_id=principal signed by owner) -> 403
         owner_sig = sign_forgive_abort_request(
             step_no=2,
@@ -393,6 +419,7 @@ def test_4_append_only_triggers_and_tampered_db_fail_closed_on_reload(tmp_path: 
 def _mock_client_with_mutations(
     app: Any,
     *,
+    signer: PartyKeypair,
     chain_mutator: Any = None,
     challenge_mutator: Any = None,
     force_status: int | None = None,
@@ -403,13 +430,13 @@ def _mock_client_with_mutations(
         if force_status is not None:
             return httpx.Response(force_status, json={"detail": "forced outage"})
         if request.method == "GET" and request.url.path == "/vass/chain":
-            payload: Dict[str, Any] = copy.deepcopy(tc.get("/vass/chain").json())
+            payload: Dict[str, Any] = copy.deepcopy(_signed_vass_get(tc, "/vass/chain", signer).json())
             if chain_mutator is not None:
                 chain_mutator(payload)
             return httpx.Response(200, json=payload)
         if request.method == "POST" and request.url.path == "/vass/challenge":
             req_body = json.loads(request.content.decode("utf-8"))
-            resp = tc.post("/vass/challenge", json=req_body)
+            resp = _signed_vass_post(tc, "/vass/challenge", req_body, signer)
             payload = copy.deepcopy(resp.json())
             if challenge_mutator is not None:
                 challenge_mutator(payload)
@@ -436,11 +463,12 @@ def test_5_tampered_challenge_response_and_http_errors_yield_conflict_opponent(t
         def _tamper_block(p: Dict[str, Any]) -> None:
             p["proofs"][0]["block_bytes_b64"] = _b64(b"forged-block")
 
-        c_blk = _mock_client_with_mutations(app, challenge_mutator=_tamper_block)
+        c_blk = _mock_client_with_mutations(app, signer=prin_kp, challenge_mutator=_tamper_block)
         try:
             v_blk = RemoteStorageChallengeClient(
                 "http://mock-vass",
                 expected_owner_pub_hex=owner_kp.public_key_hex,
+                caller_signer=prin_kp,
                 http_client=c_blk,
             ).challenge_step("auditor.1", 2, [0])
             assert v_blk.belnap_value == "CONFLICT"
@@ -452,11 +480,12 @@ def test_5_tampered_challenge_response_and_http_errors_yield_conflict_opponent(t
         def _tamper_sig(p: Dict[str, Any]) -> None:
             p["signature_hex"] = "00" * 64
 
-        c_sig = _mock_client_with_mutations(app, challenge_mutator=_tamper_sig)
+        c_sig = _mock_client_with_mutations(app, signer=prin_kp, challenge_mutator=_tamper_sig)
         try:
             v_sig = RemoteStorageChallengeClient(
                 "http://mock-vass",
                 expected_owner_pub_hex=owner_kp.public_key_hex,
+                caller_signer=prin_kp,
                 http_client=c_sig,
             ).challenge_step("auditor.1", 2, [0])
             assert v_sig.belnap_value == "CONFLICT"
@@ -469,11 +498,12 @@ def test_5_tampered_challenge_response_and_http_errors_yield_conflict_opponent(t
         def _tamper_nonce(p: Dict[str, Any]) -> None:
             p["nonce"] = "stale-replayed-nonce"
 
-        c_nonce = _mock_client_with_mutations(app, challenge_mutator=_tamper_nonce)
+        c_nonce = _mock_client_with_mutations(app, signer=prin_kp, challenge_mutator=_tamper_nonce)
         try:
             v_nonce = RemoteStorageChallengeClient(
                 "http://mock-vass",
                 expected_owner_pub_hex=owner_kp.public_key_hex,
+                caller_signer=prin_kp,
                 http_client=c_nonce,
             ).challenge_step("auditor.1", 2, [0])
             assert v_nonce.belnap_value == "CONFLICT"
@@ -486,11 +516,12 @@ def test_5_tampered_challenge_response_and_http_errors_yield_conflict_opponent(t
         def _tamper_chain(p: Dict[str, Any]) -> None:
             p["receipts"][1]["marking_after"]["p_committed"] = 999999
 
-        c_chain = _mock_client_with_mutations(app, chain_mutator=_tamper_chain)
+        c_chain = _mock_client_with_mutations(app, signer=prin_kp, chain_mutator=_tamper_chain)
         try:
             v_chain = RemoteStorageChallengeClient(
                 "http://mock-vass",
                 expected_owner_pub_hex=owner_kp.public_key_hex,
+                caller_signer=prin_kp,
                 http_client=c_chain,
             ).challenge_step("auditor.1", 2, [0])
             assert v_chain.belnap_value == "CONFLICT"
@@ -499,11 +530,12 @@ def test_5_tampered_challenge_response_and_http_errors_yield_conflict_opponent(t
             c_chain.close()
 
         # 5e. HTTP 503 outage -> CONFLICT / OPPONENT
-        c_down = _mock_client_with_mutations(app, force_status=503)
+        c_down = _mock_client_with_mutations(app, signer=prin_kp, force_status=503)
         try:
             v_down = RemoteStorageChallengeClient(
                 "http://mock-vass",
                 expected_owner_pub_hex=owner_kp.public_key_hex,
+                caller_signer=prin_kp,
                 http_client=c_down,
             ).challenge_step("auditor.1", 2, [0])
             assert v_down.belnap_value == "CONFLICT"
@@ -515,6 +547,8 @@ def test_5_tampered_challenge_response_and_http_errors_yield_conflict_opponent(t
 
 
 def test_6_code_unfucker_cfg_soundness_gate():
+    if audit_source is None:
+        pytest.skip("optional sibling repo locus_solum/code_unfucker not present")
     svc_path = _BOOK_DIR / "infra" / "services" / "storage_vass_service.py"
     test_path = Path(__file__).resolve()
     for target in (svc_path, test_path):

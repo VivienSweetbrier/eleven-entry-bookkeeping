@@ -6,7 +6,7 @@
   "eml_suite_sha256": "2d3499c44910838a19edc254e0528cd0f4be3ef03426f50513130737be93d6d7",
   "graphify_audit": {
     "tool": "graphify",
-    "tool_bin": "C:\\Users\\Vivian\\.local\\bin\\graphify.exe",
+    "tool_bin": "graphify",
     "llm_tokens_used": 0,
     "graph_json_sha256": "3084b3e8d5c1c7f225ed79faba5495af67d41f5e6017d672b1f5b30f2625c473",
     "staged_files_sha256": {
@@ -193,5 +193,5 @@
       "linked_pe_artifact": null
     }
   },
-  "bundle_sha256": "28c4e058bbefc0775a2dcbf753f090f47c63cabec01100fb21ab78c23101c629"
+  "bundle_sha256": "ec50abcaad7eb6f8115d0f66a7e30d62c994e9ddbd4a736140035a2b576cc475"
 }

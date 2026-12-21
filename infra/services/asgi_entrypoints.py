@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import sys
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from fastapi import FastAPI
 
@@ -14,6 +14,7 @@ if str(_ROOT) not in sys.path:
 
 from booked_delegation import BookedDelegationEnforcer, CapabilityProtectedTool  # noqa: E402
 from cathedral_11e_adapter import ExternalCheckpointVerifier  # noqa: E402
+from compiled_policy_gate import CompiledWasmPolicyGate  # noqa: E402
 
 from infra.pg_backend import (  # noqa: E402
     PostgresCheckpointStore,
@@ -37,6 +38,35 @@ def _parse_csv_keys(raw: Optional[str]) -> List[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def _load_policy_gate_from_env() -> Optional[CompiledWasmPolicyGate]:
+    mode = os.environ.get("POLICY_GATE_MODE", "queue").strip().lower()
+    if mode in ("none", "off", "disabled"):
+        return None
+    art_dir_raw = os.environ.get("POLICY_ARTIFACTS_DIR", "").strip()
+    art_dir: Optional[Path] = Path(art_dir_raw) if art_dir_raw else None
+    if mode == "queue":
+        return CompiledWasmPolicyGate.load_default_queue_gate(artifacts_dir=art_dir)
+    if mode == "bayes_1pl":
+        return CompiledWasmPolicyGate.load_default_bayes_1pl_gate(artifacts_dir=art_dir)
+    raise ValueError(f"Unsupported POLICY_GATE_MODE={mode!r}; expected 'queue', 'bayes_1pl', or 'none'")
+
+
+def _parse_tool_gateways_from_env() -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    raw_multi = os.environ.get("TOOL_GATEWAY_URLS", "").strip()
+    if raw_multi:
+        for item in raw_multi.split(","):
+            if "=" in item:
+                tname, url = item.split("=", 1)
+                if tname.strip() and url.strip():
+                    out.append((tname.strip(), url.strip()))
+    single_url = os.environ.get("TOOL_GATEWAY_URL", "").strip()
+    if single_url and not out:
+        tool_name = os.environ.get("TOOL_NAME", "payment.wire").strip() or "payment.wire"
+        out.append((tool_name, single_url))
+    return out
+
+
 def build_checkpoint_asgi() -> FastAPI:
     db_path = os.environ.get("CHECKPOINT_DB_PATH", "/data/checkpoint/checkpoints.db")
     gate_pub = os.environ["PINNED_GATE_PUBLIC_KEY_HEX"]
@@ -53,7 +83,14 @@ def build_checkpoint_asgi() -> FastAPI:
         if cp_dsn
         else None
     )
-    return create_checkpoint_app(verifier, pg_checkpoint_store=pg_store)
+    extra_readers = _parse_csv_keys(os.environ.get("CHECKPOINT_READER_PUBLIC_KEYS_HEX"))
+    return create_checkpoint_app(
+        verifier,
+        pg_checkpoint_store=pg_store,
+        tenant_id=tenant_id,
+        reader_public_keys_hex=extra_readers,
+        require_read_auth=True,
+    )
 
 
 def build_enforcer_asgi() -> FastAPI:
@@ -68,13 +105,23 @@ def build_enforcer_asgi() -> FastAPI:
         expected_party_id=enforcer_id,
         expected_public_key_hex=os.environ.get("ENFORCER_PUBLIC_KEY_HEX"),
     )
-    client = RemoteCheckpointClient(checkpoint_url) if checkpoint_url else None
+    client = (
+        RemoteCheckpointClient(
+            checkpoint_url,
+            caller_signer=kp,
+            audience=f"checkpoint-verifier:{tenant_id}",
+        )
+        if checkpoint_url
+        else None
+    )
+    policy_gate = _load_policy_gate_from_env()
     enforcer = BookedDelegationEnforcer(
         kp.party_id,
         kp.public_key_hex,
         db_path=db_path,
         tenant_id=tenant_id,
         checkpoint_verifier=client,
+        policy_gate=policy_gate,
     )
     db_url = os.environ.get("DATABASE_URL", "").strip()
     pg_mirror = (
@@ -83,14 +130,19 @@ def build_enforcer_asgi() -> FastAPI:
         else None
     )
     extra_admins = _parse_csv_keys(os.environ.get("ENFORCER_ADMIN_PUBLIC_KEYS_HEX"))
+    extra_rev_callers = _parse_csv_keys(os.environ.get("TOOL_PUBLIC_KEY_HEX"))
+    remote_gateways = _parse_tool_gateways_from_env()
     fail_closed_mirror = os.environ.get("PG_MIRROR_FAIL_CLOSED", "1").strip() != "0"
     return create_enforcer_app(
         enforcer,
         ledger_signer=kp,
         pg_mirror=pg_mirror,
         admin_public_keys_hex=extra_admins,
+        revocation_caller_public_keys_hex=extra_rev_callers,
+        remote_tool_gateways=remote_gateways,
         fail_closed_mirror=fail_closed_mirror,
         require_admin_auth=True,
+        require_revocation_auth=True,
     )
 
 
@@ -109,6 +161,7 @@ def build_tool_gateway_asgi() -> FastAPI:
         expected_party_id=tool_party_id,
         expected_public_key_hex=os.environ.get("TOOL_PUBLIC_KEY_HEX"),
     )
+    policy_gate = _load_policy_gate_from_env()
     tool = CapabilityProtectedTool(
         tool_name,
         tool_kp,
@@ -119,8 +172,10 @@ def build_tool_gateway_asgi() -> FastAPI:
             enforcer_public_key_hex=enforcer_pub,
             expected_enforcer_id=enforcer_id,
             expected_tenant_id=tenant_id,
+            caller_signer=tool_kp,
         ),
         require_parameters_bytes=True,
+        policy_gate=policy_gate,
     )
     tool_dsn = os.environ.get("TOOL_DATABASE_URL", "").strip()
     pg_tool_store = (

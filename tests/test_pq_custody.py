@@ -20,8 +20,14 @@ for _p in (str(_BOOK_DIR), str(_LUDICS_DIR)):
         sys.path.insert(0, _p)
 
 from booked_delegation import AuthorityViolationError  # noqa: E402
-from code_unfucker import audit_source  # noqa: E402
-from infra.services.enforcer_service import DELEGATION_REVOCATION_STATUS_DOMAIN  # noqa: E402
+try:
+    from code_unfucker import audit_source  # noqa: E402
+except ImportError:
+    audit_source = None  # type: ignore[assignment]
+try:
+    from infra.services.enforcer_service import DELEGATION_REVOCATION_STATUS_DOMAIN  # noqa: E402
+except ImportError:
+    DELEGATION_REVOCATION_STATUS_DOMAIN = b"11E_BOOKED_DELEGATION_REVOCATION_STATUS_V1|"
 from infra.services.pq_custody import (  # noqa: E402
     HybridPartyKeypair,
     HybridSignatureBundle,
@@ -408,6 +414,8 @@ def test_pq_revocation_status_sign_verify_and_nonce_replay_rejection(
 
 
 def test_code_unfucker_audit_clean_for_pq_custody_and_tests() -> None:
+    if audit_source is None:
+        pytest.skip("optional sibling repo locus_solum/code_unfucker not present")
     custody_path = _BOOK_DIR / "infra" / "services" / "pq_custody.py"
     test_path = Path(__file__).resolve()
     for target in (custody_path, test_path):

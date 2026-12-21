@@ -10,8 +10,9 @@ import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import uuid
 
-import psycopg
 import pytest
+
+psycopg = pytest.importorskip("psycopg")
 
 _TESTS_DIR = Path(__file__).resolve().parent
 _BOOK_DIR = _TESTS_DIR.parent
@@ -22,7 +23,10 @@ for _p in (str(_BOOK_DIR), str(_LUDICS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from code_unfucker import audit_source  # noqa: E402
+try:
+    from code_unfucker import audit_source  # noqa: E402
+except ImportError:
+    audit_source = None  # type: ignore[assignment]
 from infra.pg_backend import (  # noqa: E402
     GENESIS_CHAIN_HASH,
     IMMUTABLE_TABLES,
@@ -756,6 +760,8 @@ def test_recursive_limit_checker_cte_cycle_guard_and_exact_int_coercion() -> Non
 
 
 def test_code_unfucker_audit_clean() -> None:
+    if audit_source is None:
+        pytest.skip("optional sibling repo locus_solum/code_unfucker not present")
     targets = (
         _BOOK_DIR / "infra" / "pg_backend.py",
         _BOOK_DIR / "tests" / "test_pg_backend.py",

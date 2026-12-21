@@ -7,9 +7,13 @@ import re
 import sys
 
 import pytest
-import yaml
 
-from .conftest import REPOS
+yaml = pytest.importorskip("yaml")
+
+from .conftest import REPOS  # noqa: E402
+
+if not (REPOS["mcp-chassis"].is_dir() and REPOS["aladdin-infra"].is_dir()):
+    pytest.skip("optional sibling repos mcp-chassis / aladdin-infra not present", allow_module_level=True)
 
 
 # =============================================================================

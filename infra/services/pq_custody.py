@@ -19,7 +19,6 @@ from booked_delegation import (  # noqa: E402
     verify_domain_digest,
 )
 from cathedral_11e_adapter import _parse_iso_utc, _validate_sha256_hex  # noqa: E402
-from infra.services.enforcer_service import DELEGATION_REVOCATION_STATUS_DOMAIN  # noqa: E402
 from ledger_v2 import (  # noqa: E402
     Rejected,
     _canonical_json_dumps,
@@ -32,6 +31,8 @@ from pq_ledger_v2 import (  # noqa: E402
     SUITE_HYBRID_PQ_V1,
 )
 import pq_slh_dsa_fips205 as slh  # noqa: E402
+
+DELEGATION_REVOCATION_STATUS_DOMAIN = b"11E_BOOKED_DELEGATION_REVOCATION_STATUS_V1|"
 
 _REVOCATION_PAYLOAD_KEYS: Tuple[str, ...] = (
     "enforcer_id",

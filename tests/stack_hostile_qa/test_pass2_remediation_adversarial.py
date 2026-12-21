@@ -19,9 +19,11 @@ import sqlite3
 import sys
 from types import MappingProxyType
 
-from fastapi.testclient import TestClient
 import pytest
-import yaml
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
+yaml = pytest.importorskip("yaml")
 
 from .conftest import REPOS, make_delegation_fixture, utc_iso
 
@@ -116,11 +118,14 @@ def test_pass2_ic2_unified_stack_least_privilege_and_lf_init_scripts() -> None:
     assert "02_service_logins.sh" in ala_vols
 
     # Linux /bin/sh breaks on CRLF (\r\n) shebangs inside official Postgres alpine containers
-    for sh_path in (
+    sh_paths = [
         REPOS["eleven-entry-bookkeeping"] / "infra" / "postgres" / "02_service_logins.sh",
-        REPOS["mcp-chassis"] / "02_service_logins.sh",
-        REPOS["aladdin-infra"] / "02_service_logins.sh",
-    ):
+    ]
+    for opt_repo in ("mcp-chassis", "aladdin-infra"):
+        opt_sh = REPOS[opt_repo] / "02_service_logins.sh"
+        if opt_sh.is_file():
+            sh_paths.append(opt_sh)
+    for sh_path in sh_paths:
         raw_bytes = sh_path.read_bytes()
         assert sh_path.is_file()
         assert b"\r\n" not in raw_bytes, f"CRLF line endings in {sh_path} will break Linux Postgres initdb!"
@@ -130,6 +135,8 @@ def test_pass2_ic2_unified_stack_least_privilege_and_lf_init_scripts() -> None:
 def test_pass2_oe1_obb_gate_pii_variants_refusal_receipt_and_unique_revoke(tmp_path: Path) -> None:
     """[PASS 2 / OE-1] OBB gate must reject bytearray/memoryview/MappingProxyType PII, emit GREY refusal, and support suspend->revoke."""
     obb_dir = REPOS["one-big-backend"]
+    if not (obb_dir / "obb_11d_delegation_gate.py").is_file():
+        pytest.skip("optional sibling repo one-big-backend not present")
     gm = _load_iso("qa_p2_obb_gate", obb_dir / "obb_11d_delegation_gate.py", obb_dir)
     rt = gm.ObbDelegationRuntime(db_dir=tmp_path / "obb_p2")
     try:
@@ -181,7 +188,10 @@ def test_pass2_oe1_obb_gate_pii_variants_refusal_receipt_and_unique_revoke(tmp_p
 
 def test_pass2_oe2_bulletin_board_cv_origin_bypass_variants() -> None:
     """[PASS 2 / OE-2] _is_loopback_origin_allowed must reject lookalike hosts (127.0.0.1.evil.com, null, evil.com)."""
-    bb_src = (REPOS["bulletin_board"] / "server.py").read_text(encoding="utf-8")
+    bb_srv = REPOS["bulletin_board"] / "server.py"
+    if not bb_srv.is_file():
+        pytest.skip("optional sibling repo bulletin_board not present")
+    bb_src = bb_srv.read_text(encoding="utf-8")
     # Extract pure helper without importing bulletin_board/server.py (which touches live OBB DBs via obb_bridge)
     import re
     import urllib.parse
@@ -207,6 +217,8 @@ def test_pass2_oe2_bulletin_board_cv_origin_bypass_variants() -> None:
 
 def test_pass2_sr1_sofia_drift_detector_negative_controls(tmp_path: Path) -> None:
     """[PASS 2 / SR-1] Narrowing SOFIA drift regex must STILL catch real stale sweetbrier-node/11d-spreadsheet-poc paths."""
+    if not (REPOS["locus_solum"] / "sofia_product.py").is_file():
+        pytest.skip("optional sibling repo locus_solum not present")
     sp = _load_iso("qa_p2_sofia_product", REPOS["locus_solum"] / "sofia_product.py", REPOS["locus_solum"])
 
     bad_file = tmp_path / "bad_drift.py"
@@ -232,6 +244,8 @@ def test_pass2_sr1_sofia_drift_detector_negative_controls(tmp_path: Path) -> Non
 def test_pass2_sr2_helix_host_variants_mcp_refusal_and_tx2_no_phantom_receipt(tmp_path: Path) -> None:
     """[PASS 2 / SR-2] Helix must block Host rebinding variants, refuse unleased MCP mutations, and avoid phantom BookV2 receipts on DB error."""
     rh_dir = REPOS["helix_rhizome"]
+    if not (rh_dir / "helix_rhizome_engine.py").is_file():
+        pytest.skip("optional sibling repo helix_rhizome not present")
     hr = _load_iso("qa_p2_helix_engine", rh_dir / "helix_rhizome_engine.py", rh_dir)
     rg = _load_iso("qa_p2_rhizome_gate", rh_dir / "rhizome_delegation_gate.py", rh_dir)
 
@@ -301,6 +315,8 @@ def test_pass2_sr2_helix_host_variants_mcp_refusal_and_tx2_no_phantom_receipt(tm
 def test_pass2_sr3_bsar_human_resume_authz_challenge_replay_and_burned_lease(tmp_path: Path) -> None:
     """[PASS 2 / SR-3] BSA-R must reject agent-signed resume, reject replayed challenge, accept human-signed resume, and burn lease on failed effect."""
     bsar_dir = REPOS["bsa-r"]
+    if not (bsar_dir / "bsar" / "delegation_capability_gate.py").is_file():
+        pytest.skip("optional sibling repo bsa-r not present")
     gm = _load_iso("qa_p2_bsar_gate", bsar_dir / "bsar" / "delegation_capability_gate.py", bsar_dir)
 
     class _FlakyEngine:

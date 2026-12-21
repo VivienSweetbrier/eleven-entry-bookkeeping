@@ -103,8 +103,8 @@ def _setup_world(tmp_path: Optional[Path] = None, start: Optional[datetime] = No
     enforcer.register_party_public(custodian, "custodian")
     enforcer.register_party_public(dash, "llm")
     enforcer.register_party_public(sub_worker, "agent_system")
-    enforcer.register_party_public(mail_tool_kp, "tool")
-    enforcer.register_party_public(compute_tool_kp, "tool")
+    enforcer.register_party_public(mail_tool_kp, "tool", bound_tool_name="mail.send")
+    enforcer.register_party_public(compute_tool_kp, "tool", bound_tool_name="compute.run")
 
     mail_sink = CapabilityProtectedMailSink(
         mail_tool_kp,
@@ -266,7 +266,8 @@ def test_worked_example_delegated_email_end_to_end_and_before_during_after_autho
     body = "Every delegated action carries capability-enforced provenance."
     payload = canonical_mail_payload(recipient, subject, body)
     art_hash = hashlib.sha256(payload).hexdigest()
-    param_hash = _sha(f"smtp:{recipient}:{subject}")
+    param_bytes = f"smtp:{recipient}:{subject}".encode("utf-8")
+    param_hash = hashlib.sha256(param_bytes).hexdigest()
 
     proposal = ActionProposal(
         action_id="act-mail-001",
@@ -303,7 +304,14 @@ def test_worked_example_delegated_email_end_to_end_and_before_during_after_autho
     token = enforcer.propose_and_mint_lease(proposal, approval=approval, enforcer_signer=w["enforcer_kp"])
 
     # Stage 4.5 Capability-protected send_mail + record tool-signed receipt
-    receipt = mail_sink.send_mail(token, recipient=recipient, subject=subject, body=body, actual_cost_minor=15)
+    receipt = mail_sink.send_mail(
+        token,
+        recipient=recipient,
+        subject=subject,
+        body=body,
+        parameters_bytes=param_bytes,
+        actual_cost_minor=15,
+    )
     enforcer.record_execution_receipt(receipt, ledger_signer=w["enforcer_kp"])
 
     # Stage 4.6 Post-execution review with verified inspection evidence
@@ -762,10 +770,10 @@ def test_rule06_prospective_revocation_preserves_history_and_enforces_in_flight_
             runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
         )
         t1 = enforcer.propose_and_mint_lease(p1, enforcer_signer=w["enforcer_kp"])
-        r1 = tool.invoke(t1, p1_bytes, actual_cost_minor=10)
+        r1 = tool.invoke(t1, p1_bytes, parameters_bytes=f"p1-{policy}".encode("utf-8"), actual_cost_minor=10)
         enforcer.record_execution_receipt(r1, ledger_signer=w["enforcer_kp"])
 
-        # Action 2 leased before revocation, executed, then mandate is revoked BEFORE receipt booking
+        # Action 2 leased before revocation, then mandate is revoked BEFORE tool executes in-flight
         p2_bytes = f"payload-2-{policy}".encode()
         p2 = ActionProposal(
             action_id=f"act2-{policy}",
@@ -786,7 +794,6 @@ def test_rule06_prospective_revocation_preserves_history_and_enforces_in_flight_
             runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
         )
         t2 = enforcer.propose_and_mint_lease(p2, enforcer_signer=w["enforcer_kp"])
-        r2 = tool.invoke(t2, p2_bytes, actual_cost_minor=10)
 
         clock.advance(seconds=1)
         rev = RevocationNotice(
@@ -798,6 +805,7 @@ def test_rule06_prospective_revocation_preserves_history_and_enforces_in_flight_
             effective_at=clock().isoformat().replace("+00:00", "Z"),
         ).with_signature(w["christopher"])
         enforcer.revoke_or_suspend(rev, ledger_signer=w["enforcer_kp"])
+        r2 = tool.invoke(t2, p2_bytes, parameters_bytes=f"p2-{policy}".encode("utf-8"), actual_cost_minor=10)
 
         # New action AFTER revocation is always blocked
         p3 = ActionProposal(
@@ -880,7 +888,7 @@ def test_rule07_inspection_required_review_blocks_blind_rubber_stamp():
         runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
     )
     tok = enforcer.propose_and_mint_lease(p, enforcer_signer=w["enforcer_kp"])
-    rec = tool.invoke(tok, raw, actual_cost_minor=10)
+    rec = tool.invoke(tok, raw, parameters_bytes=b"sp", actual_cost_minor=10)
     enforcer.record_execution_receipt(rec, ledger_signer=w["enforcer_kp"])
 
     blind_review = ReviewRecord(
@@ -920,7 +928,7 @@ def test_rule07_inspection_required_review_blocks_blind_rubber_stamp():
         runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
     )
     tok2 = enforcer.propose_and_mint_lease(p2, enforcer_signer=w["enforcer_kp"])
-    rec2 = tool.invoke(tok2, raw, actual_cost_minor=10)
+    rec2 = tool.invoke(tok2, raw, parameters_bytes=b"sp2", actual_cost_minor=10)
     enforcer.record_execution_receipt(rec2, ledger_signer=w["enforcer_kp"])
 
     uninspected = ReviewRecord(
@@ -1115,12 +1123,12 @@ def test_rule11_and_sec9_off_the_books_bypass_refused_and_missing_receipt_blocke
 
     # 4. Tampered artifact at mail sink -> REFUSED (token not consumed yet!)
     with pytest.raises(OffBooksBypassError, match="Payload SHA-256 mismatch"):
-        mail_sink.send_mail(tok, recipient="alice@example.org", subject="Hi", body="Tampered!")
+        mail_sink.send_mail(tok, recipient="alice@example.org", subject="Hi", body="Tampered!", parameters_bytes=b"cap-p")
 
     # 5. Valid send succeeds, then immediate replay of same token -> REFUSED
-    mail_sink.send_mail(tok, recipient="alice@example.org", subject="Hi", body="Legit")
+    mail_sink.send_mail(tok, recipient="alice@example.org", subject="Hi", body="Legit", parameters_bytes=b"cap-p")
     with pytest.raises(OffBooksBypassError, match="already consumed"):
-        mail_sink.send_mail(tok, recipient="alice@example.org", subject="Hi", body="Legit")
+        mail_sink.send_mail(tok, recipient="alice@example.org", subject="Hi", body="Legit", parameters_bytes=b"cap-p")
 
 
 def test_rule12_accountability_refuses_llm_tool_unnamed_and_default_custodian():
@@ -1259,7 +1267,14 @@ def test_cto_fix2_sec9_tool_sqlite_persistence_blocks_replay_and_preserves_log_a
         runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
     )
     tok = enforcer.propose_and_mint_lease(p, enforcer_signer=w["enforcer_kp"], lease_ttl_seconds=60)
-    rec = sink_v1.send_mail(tok, recipient="alice@example.org", subject="Restart Test", body="Persist consumed leases", actual_cost_minor=15)
+    rec = sink_v1.send_mail(
+        tok,
+        recipient="alice@example.org",
+        subject="Restart Test",
+        body="Persist consumed leases",
+        parameters_bytes=b"restart-p",
+        actual_cost_minor=15,
+    )
     sink_v1.close()
 
     # Full restart of the tool process while token is STILL unexpired
@@ -1271,7 +1286,14 @@ def test_cto_fix2_sec9_tool_sqlite_persistence_blocks_replay_and_preserves_log_a
     )
     try:
         with pytest.raises(OffBooksBypassError, match="already consumed"):
-            sink_v2.send_mail(tok, recipient="alice@example.org", subject="Restart Test", body="Persist consumed leases", actual_cost_minor=15)
+            sink_v2.send_mail(
+                tok,
+                recipient="alice@example.org",
+                subject="Restart Test",
+                body="Persist consumed leases",
+                parameters_bytes=b"restart-p",
+                actual_cost_minor=15,
+            )
 
         # Append-only trigger blocks deleting tool execution log
         with pytest.raises(sqlite3.DatabaseError, match="DELETE forbidden"):
@@ -1360,7 +1382,6 @@ def test_cto_fix3_rule06_retroactive_revocation_blocked_and_ancestor_revocation_
         runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
     )
     tok = enforcer.propose_and_mint_lease(p_child, enforcer_signer=w["enforcer_kp"])
-    rec = tool.invoke(tok, raw, actual_cost_minor=10)
 
     # §4.7: Retroactive backdated revocation MUST fail!
     clock.advance(seconds=10)
@@ -1385,6 +1406,7 @@ def test_cto_fix3_rule06_retroactive_revocation_blocked_and_ancestor_revocation_
         effective_at=clock().isoformat().replace("+00:00", "Z"),
     ).with_signature(w["christopher"])
     enforcer.revoke_or_suspend(parent_rev, ledger_signer=w["enforcer_kp"])
+    rec = tool.invoke(tok, raw, parameters_bytes=b"child-if-p", actual_cost_minor=10)
 
     child_snap = enforcer.authority_at("m-anc-child")
     assert child_snap.phase == "AFTER_REVOKED"
@@ -1601,7 +1623,6 @@ def test_council_p0_2_pre_revocation_release_approval_cannot_replay_as_escalatio
     ).with_signature(w["christopher"])
 
     tok = enforcer.propose_and_mint_lease(p, approval=pre_rev_approval, enforcer_signer=w["enforcer_kp"])
-    rec = mail_sink.send_mail(tok, recipient="alice@example.org", subject="Esc", body="Body", actual_cost_minor=10)
 
     clock.advance(seconds=5)
     enforcer.revoke_or_suspend(
@@ -1610,10 +1631,18 @@ def test_council_p0_2_pre_revocation_release_approval_cannot_replay_as_escalatio
             mandate_id=m.mandate_id,
             revoker_id="christopher",
             kind="revoked",
-            reason="Revoke before receipt booking",
+            reason="Revoke before in-flight execution",
             effective_at=clock().isoformat().replace("+00:00", "Z"),
         ).with_signature(w["christopher"]),
         ledger_signer=w["enforcer_kp"],
+    )
+    rec = mail_sink.send_mail(
+        tok,
+        recipient="alice@example.org",
+        subject="Esc",
+        body="Body",
+        parameters_bytes=b"esc-p",
+        actual_cost_minor=10,
     )
 
     # Replaying Stage 4.4 pre-revocation ReleaseApproval as escalation_approval MUST FAIL!
@@ -1808,7 +1837,14 @@ def test_council_p0_4_rule08_param_salt_and_cross_mandate_duplicate_plus_tool_mi
     )
     try:
         with pytest.raises(OffBooksBypassError, match="below tool metered minimum"):
-            metered_sink.send_mail(tok, recipient="alice@example.org", subject="Invoice", body="Pay $50", actual_cost_minor=0)
+            metered_sink.send_mail(
+                tok,
+                recipient="alice@example.org",
+                subject="Invoice",
+                body="Pay $50",
+                parameters_bytes=b"salt-A",
+                actual_cost_minor=0,
+            )
     finally:
         metered_sink.close()
 
@@ -1859,7 +1895,7 @@ def test_council_p0_5_subdelegation_depth_escalation_reviewer_swap_and_unactivat
     with pytest.raises(AuthorityViolationError, match="reassign release authority"):
         enforcer.issue_mandate(bad_rev, ledger_signer=w["enforcer_kp"])
 
-    # Valid child activated while PARENT is NOT activated -> execution REFUSED & authority_at is BEFORE!
+    # Issuing a child while PARENT is NOT activated -> immediately REFUSED!
     child = _make_llm_mandate(
         w,
         mandate_id="m-sub-unact-parent-child",
@@ -1870,30 +1906,8 @@ def test_council_p0_5_subdelegation_depth_escalation_reviewer_swap_and_unactivat
         review_gates=(),
         signers=(w["dash"], w["christopher"]),
     )
-    enforcer.issue_mandate(child, ledger_signer=w["enforcer_kp"])
-    _activate_llm(w, child)
-
-    assert enforcer.authority_at("m-sub-unact-parent-child").phase == "BEFORE"
-    p_child = ActionProposal(
-        action_id="act-unact-parent",
-        mandate_id="m-sub-unact-parent-child",
-        actor_id="agent.subworker",
-        proposed_action="draft_email",
-        tool_name="compute.run",
-        data_class="public",
-        counterparty="alice@example.org",
-        jurisdiction="CA-MB",
-        parameters_hash=_sha("up-p"),
-        artifact_hash=_sha("up-a"),
-        expected_external_effect="Fail",
-        estimated_cost_minor=5,
-        runtime_model_id="dash-sonnet",
-        runtime_model_version="2026-12-15",
-        runtime_configuration_hash=child.configuration_hash,
-        runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
-    )
     with pytest.raises(AuthorityViolationError, match="has not been bound and activated"):
-        enforcer.propose_and_mint_lease(p_child, enforcer_signer=w["enforcer_kp"])
+        enforcer.issue_mandate(child, ledger_signer=w["enforcer_kp"])
 
 
 def test_council_p0_6_rule10_incident_review_preserved_reverse_sidecar_deletion_and_fail_closed_checkpoint(tmp_path: Path):
@@ -1927,7 +1941,7 @@ def test_council_p0_6_rule10_incident_review_preserved_reverse_sidecar_deletion_
         runtime_credential_set_hash=_sha("scoped-enforcer-only-creds"),
     )
     tok = enforcer.propose_and_mint_lease(p, enforcer_signer=w["enforcer_kp"])
-    rec = tool.invoke(tok, raw, actual_cost_minor=10)
+    rec = tool.invoke(tok, raw, parameters_bytes=b"p06-p", actual_cost_minor=10)
     enforcer.record_execution_receipt(rec, ledger_signer=w["enforcer_kp"])
 
     # Review opens an incident -> records bd_incidents row and blocks second review overwrite

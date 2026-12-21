@@ -46,6 +46,7 @@ from cathedral_11e_adapter import (  # noqa: E402
     CheckpointAnchor,
     ExternalCheckpointVerifier,
     sign_francotrope_draft,
+    sign_quota_update,
 )
 from ledger_v2 import (  # noqa: E402
     EntryV2,
@@ -396,7 +397,22 @@ def _make_joint_fixture(
     for kp in (principal, service, agent):
         led.book.register_party_public(kp)
     led.book.register_account("acct.principal.ops", principal.party_id)
-    led.set_account_spend_quota("acct.principal.ops", "USD_CENTS", quota)
+    q_ts = "2026-12-14T00:00:00Z"
+    led.set_account_spend_quota(
+        "acct.principal.ops",
+        "USD_CENTS",
+        quota,
+        signed_by_party_id=principal.party_id,
+        quota_signature_hex=sign_quota_update(
+            principal,
+            tenant_id=led.book.tenant_id,
+            account_id="acct.principal.ops",
+            unit="USD_CENTS",
+            max_cumulative_minor=quota,
+            set_at_utc=q_ts,
+        ),
+        set_at_utc=q_ts,
+    )
 
     led.book.register_definition(
         "cathedral-policy.v1",
@@ -1155,7 +1171,22 @@ def test_five_shot_split_key_joint_handshake_protocol(tmp_path: Path):
     for kp in (principal_kp, agent_kp):
         ledger.book.register_party_public(kp)
     ledger.book.register_account("acct.principal.ops", principal_kp.party_id)
-    ledger.set_account_spend_quota("acct.principal.ops", "USD_CENTS", 1_000)
+    hs_q_ts = "2026-12-14T00:00:00Z"
+    ledger.set_account_spend_quota(
+        "acct.principal.ops",
+        "USD_CENTS",
+        1_000,
+        signed_by_party_id=principal_kp.party_id,
+        quota_signature_hex=sign_quota_update(
+            principal_kp,
+            tenant_id=ledger.book.tenant_id,
+            account_id="acct.principal.ops",
+            unit="USD_CENTS",
+            max_cumulative_minor=1_000,
+            set_at_utc=hs_q_ts,
+        ),
+        set_at_utc=hs_q_ts,
+    )
     ledger.book.register_definition(
         "cathedral-policy.v1",
         {"wire.transfer": "Authorized transfer", "api.compute": "Metered compute"},
@@ -1210,7 +1241,9 @@ def test_five_shot_split_key_joint_handshake_protocol(tmp_path: Path):
         proposed_at_utc="2026-12-15T15:00:00Z",
         premise_evidence_sha256=ev1,
     )
-    d1_agent = sign_francotrope_draft(ledger.prepare_decision_draft(p1), agent_kp)
+    d1_agent = sign_francotrope_draft(
+        ledger.prepare_decision_draft(p1, server_clock_utc="2026-12-15T15:00:02Z"), agent_kp
+    )
     v1 = json.loads(
         gate_proc.evaluate_and_cosign_envelope(_wire_envelope(p1, d1_agent), server_now_utc="2026-12-15T15:00:02Z")
     )
@@ -1244,10 +1277,14 @@ def test_five_shot_split_key_joint_handshake_protocol(tmp_path: Path):
     )
     assert v2_gate["verdict"] == "DENY"
     with pytest.raises(Rejected):
-        ledger.prepare_decision_draft(p2_replay)
+        ledger.prepare_decision_draft(p2_replay, server_clock_utc="2026-12-15T15:01:01Z")
     p2_mismatch = dataclasses.replace(p1, action_id="shot-2-mis", nonce="n-002-mis", budget_minor=100)
     with pytest.raises(Rejected, match="Proposal-vs-draft mismatch"):
-        ledger.commit_signed_decision(p2_mismatch, _attach_gate_sig(d1_agent, v1["gate_signature_hex"]))
+        ledger.commit_signed_decision(
+            p2_mismatch,
+            _attach_gate_sig(d1_agent, v1["gate_signature_hex"]),
+            server_clock_utc="2026-12-15T15:01:01Z",
+        )
     shot_results.append("RED_BLOCKED")
 
     # --- SHOT 3 (RED): Under-budget variable spend (350 of 500) + slack release conserving 350 ---
@@ -1259,7 +1296,9 @@ def test_five_shot_split_key_joint_handshake_protocol(tmp_path: Path):
         budget_minor=500,
         proposed_at_utc="2026-12-15T15:02:00Z",
     )
-    d3_agent = sign_francotrope_draft(ledger.prepare_decision_draft(p3), agent_kp)
+    d3_agent = sign_francotrope_draft(
+        ledger.prepare_decision_draft(p3, server_clock_utc="2026-12-15T15:02:02Z"), agent_kp
+    )
     v3 = json.loads(
         gate_proc.evaluate_and_cosign_envelope(_wire_envelope(p3, d3_agent), server_now_utc="2026-12-15T15:02:02Z")
     )
@@ -1295,7 +1334,9 @@ def test_five_shot_split_key_joint_handshake_protocol(tmp_path: Path):
 
     # --- SHOT 4 (RED): Crash limbo + Agent self-forgiveness blocked + Backdated revoked mandate ---
     p4 = dataclasses.replace(p1, action_id="shot-4", nonce="n-004", budget_minor=150, proposed_at_utc="2026-12-15T15:03:00Z")
-    d4_agent = sign_francotrope_draft(ledger.prepare_decision_draft(p4), agent_kp)
+    d4_agent = sign_francotrope_draft(
+        ledger.prepare_decision_draft(p4, server_clock_utc="2026-12-15T15:03:02Z"), agent_kp
+    )
     v4 = json.loads(
         gate_proc.evaluate_and_cosign_envelope(_wire_envelope(p4, d4_agent), server_now_utc="2026-12-15T15:03:02Z")
     )
@@ -1333,7 +1374,9 @@ def test_five_shot_split_key_joint_handshake_protocol(tmp_path: Path):
     ledger.book.revoke_mandate("M-HANDSHAKE", principal_kp, "2026-12-15T15:04:00Z", "Handshake test revoke")
     gate_proc.revoked_mandates["M-HANDSHAKE"] = "2026-12-15T15:04:00Z"
     p4_backdated = dataclasses.replace(p1, action_id="shot-4b", nonce="n-004b", budget_minor=50, proposed_at_utc="2026-12-15T15:03:59Z")
-    d4b_agent = sign_francotrope_draft(ledger.prepare_decision_draft(p4_backdated), agent_kp)
+    with pytest.raises(Rejected, match="revoked"):
+        ledger.prepare_decision_draft(p4_backdated, server_clock_utc="2026-12-15T15:04:05Z")
+    d4b_agent = sign_francotrope_draft(ledger._build_canonical_decision_draft(p4_backdated), agent_kp)
     v4b = json.loads(
         gate_proc.evaluate_and_cosign_envelope(_wire_envelope(p4_backdated, d4b_agent), server_now_utc="2026-12-15T15:04:05Z")
     )
@@ -1355,7 +1398,9 @@ def test_five_shot_split_key_joint_handshake_protocol(tmp_path: Path):
         policy_definition_version="cathedral-policy.v1",
         proposed_at_utc="2026-12-15T15:05:00Z",
     )
-    d5_draft = sign_francotrope_draft(ledger.prepare_decision_draft(p5_fake), principal_kp)
+    d5_draft = sign_francotrope_draft(
+        ledger.prepare_decision_draft(p5_fake, server_clock_utc="2026-12-15T15:05:01Z"), principal_kp
+    )
     v5 = json.loads(
         gate_proc.evaluate_and_cosign_envelope(
             _wire_envelope(p5_fake, d5_draft),

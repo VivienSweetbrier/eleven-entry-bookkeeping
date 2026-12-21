@@ -14,9 +14,11 @@ from pathlib import Path
 import sys
 from typing import Any, Dict, List, Sequence, Tuple
 
-from fastapi.testclient import TestClient
-import httpx
 import pytest
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
+httpx = pytest.importorskip("httpx")
 
 _TESTS_DIR = Path(__file__).resolve().parent
 _BOOK_DIR = _TESTS_DIR.parent
@@ -39,7 +41,10 @@ from booked_delegation import (  # noqa: E402
     RevocationNotice,
 )
 from cathedral_11e_adapter import ExternalCheckpointVerifier  # noqa: E402
-from code_unfucker import audit_source  # noqa: E402
+try:
+    from code_unfucker import audit_source  # noqa: E402
+except ImportError:
+    audit_source = None  # type: ignore[assignment]
 from infra.pg_backend import PostgresDelegationMirror  # noqa: E402
 from infra.services.asgi_entrypoints import build_enforcer_asgi  # noqa: E402
 from infra.services.checkpoint_service import RemoteCheckpointClient, create_checkpoint_app  # noqa: E402
@@ -110,8 +115,8 @@ def test_full_split_process_http_lifecycle_and_pg_mirror() -> None:
         hashlib.sha256(bytes.fromhex(enf_kp.public_key_hex)).hexdigest(),
         pinned_gate_public_key_hex=enf_kp.public_key_hex,
     )
-    cp_http = TestClient(create_checkpoint_app(verifier))
-    remote_cp = RemoteCheckpointClient("http://cp", http_client=cp_http)
+    cp_http = TestClient(create_checkpoint_app(verifier, clock=clock))
+    remote_cp = RemoteCheckpointClient("http://cp", caller_signer=enf_kp, clock=clock, http_client=cp_http)
 
     enf = BookedDelegationEnforcer(
         enf_kp.party_id,
@@ -137,6 +142,7 @@ def test_full_split_process_http_lifecycle_and_pg_mirror() -> None:
         enforcer_public_key_hex=enf_kp.public_key_hex,
         expected_enforcer_id=enf_kp.party_id,
         expected_tenant_id=enf.tenant_id,
+        caller_signer=tool_kp,
         clock=clock,
         http_client=enf_http,
     )
@@ -471,6 +477,8 @@ def test_request_auth_bounded_nonce_cache_and_mandatory_audience() -> None:
 
 
 def test_split_process_test_file_cfg_clean() -> None:
+    if audit_source is None:
+        pytest.skip("optional sibling repo locus_solum/code_unfucker not present")
     diags = audit_source(Path(__file__).read_text(encoding="utf-8"), label=Path(__file__).name)
     assert [d.name for d in diags if d.has_k4_minor] == []
     assert [d.name for d in diags if d.ludics_class.startswith("OMEGA")] == []

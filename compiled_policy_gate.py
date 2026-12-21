@@ -62,6 +62,22 @@ GATE_NAMES: Dict[int, str] = {
 }
 
 DEFAULT_POLICY_ARTIFACTS_DIR: Path = Path(__file__).resolve().parent / "policy_artifacts"
+PINNED_QUEUE_GATE_WASM_SHA256: str = (
+    "e6d274b98d0e584377d75f8cb290e79ffbab45d5010ddedf6cf7edf06f1ae523"
+)
+PINNED_BAYES_1PL_WASM_SHA256: str = (
+    "79b2df91efa4cae2fca1068e8b73735c90c214ed11efda82b56c1c140baab95c"
+)
+PINNED_PROVENANCE_BUNDLE_SHA256: str = (
+    "ec50abcaad7eb6f8115d0f66a7e30d62c994e9ddbd4a736140035a2b576cc475"
+)
+PINNED_SUITE_RECEIPT_SHA256: str = (
+    "2d3499c44910838a19edc254e0528cd0f4be3ef03426f50513130737be93d6d7"
+)
+_Q16_MIN_INT: int = -2147483648
+_Q16_MAX_INT: int = 2147483647
+_Q16_MIN_FLOAT: float = _Q16_MIN_INT / float(Q16_ONE)
+_Q16_MAX_FLOAT: float = _Q16_MAX_INT / float(Q16_ONE)
 _MODULE_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
@@ -158,9 +174,27 @@ def parse_wasm_sections_strict(wasm_bytes: bytes) -> Dict[str, Any]:
     }
 
 
+def _reject_duplicate_json_keys(pairs: Sequence[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        _require(k not in out, f"POLICY_PARAMS_DUPLICATE_KEY: duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise PolicyGateRefusalError(f"POLICY_PARAMS_NON_FINITE_CONSTANT: {token!r}")
+
+
 def _parse_params_json_dict(parameters_bytes: bytes) -> Dict[str, Any]:
     try:
-        parsed = json.loads(parameters_bytes.decode("utf-8"))
+        parsed = json.loads(
+            parameters_bytes.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except PolicyGateRefusalError:
+        raise
     except Exception as exc:
         raise PolicyGateRefusalError(f"POLICY_PARAMS_INVALID_JSON: {exc}") from exc
     _require(
@@ -174,6 +208,11 @@ def _select_raw_policy_values(
     parsed: Mapping[str, Any], input_names: Sequence[str]
 ) -> List[Any]:
     if "policy_inputs" in parsed:
+        shadowed = [k for k in input_names if k in parsed]
+        _require(
+            not shadowed,
+            f"POLICY_INPUTS_SHADOWING_FORBIDDEN: cannot supply both 'policy_inputs' and named keys {shadowed}",
+        )
         pi = parsed["policy_inputs"]
         _require(
             isinstance(pi, list) and len(pi) == len(input_names),
@@ -213,12 +252,40 @@ def _extract_policy_inputs(
 
 
 def _clamp_q16_word(vf: float) -> int:
+    _require(math.isfinite(vf), f"POLICY_PARAM_NON_FINITE: {vf!r}")
+    if vf >= _Q16_MAX_FLOAT:
+        return _Q16_MAX_INT
+    if vf <= _Q16_MIN_FLOAT:
+        return _Q16_MIN_INT
     q = int(round(vf * Q16_ONE))
-    return max(-2147483648, min(2147483647, q))
+    return max(_Q16_MIN_INT, min(_Q16_MAX_INT, q))
 
 
 def _quantize_q16_strict(values: Sequence[float]) -> List[int]:
     return [_clamp_q16_word(vf) for vf in values]
+
+
+def _extract_certified_bounds(art: Mapping[str, Any]) -> Optional[Tuple[float, float]]:
+    raw_bounds = art.get("bounds")
+    if raw_bounds is None:
+        return None
+    _require(
+        isinstance(raw_bounds, list) and len(raw_bounds) == 2,
+        f"MODULE_INVALID_BOUNDS: {raw_bounds!r}",
+    )
+    lo = _coerce_finite_float("bounds[0]", raw_bounds[0])
+    hi = _coerce_finite_float("bounds[1]", raw_bounds[1])
+    _require(lo < hi, f"MODULE_INVALID_BOUNDS_ORDER: [{lo}, {hi}]")
+    return (lo, hi)
+
+
+def _any_value_outside_bounds(
+    values: Sequence[float], bounds: Optional[Tuple[float, float]]
+) -> bool:
+    if bounds is None:
+        return False
+    lo, hi = bounds
+    return any(vf < lo or vf > hi for vf in values)
 
 
 def _load_wasm_bytes(
@@ -333,6 +400,7 @@ def _verify_module_provenance(
         f"MISSING_GRAPHIFY_EXTRACTED_RECEIPT: {sym_key}",
     )
     rea_ids = _verify_rea_evidence_ids(mv.get("rea_evidence_ids", {}))
+    bounds = _extract_certified_bounds(art)
     return {
         "module_name": module_name,
         "sym_key": sym_key,
@@ -341,6 +409,7 @@ def _verify_module_provenance(
         "rea_ids": rea_ids,
         "graphify_source_file": str(booked_sym["source_file"]),
         "graphify_source_location": str(booked_sym["source_location"]),
+        "input_bounds": bounds,
     }
 
 
@@ -486,38 +555,48 @@ class CompiledWasmPolicyGate:
         self.rea_linked_pe_evidence_id = str(rea_ids["linked_pe_artifact"])
         self.graphify_source_file = str(prov["graphify_source_file"])
         self.graphify_source_location = str(prov["graphify_source_location"])
+        self.input_bounds: Optional[Tuple[float, float]] = prov["input_bounds"]
 
     @classmethod
     def load_default_queue_gate(
         cls,
         artifacts_dir: Optional[Union[Path, str]] = None,
         *,
-        expected_wasm_sha256: Optional[str] = None,
-        expected_bundle_sha256: Optional[str] = None,
+        expected_wasm_sha256: Optional[str] = PINNED_QUEUE_GATE_WASM_SHA256,
+        expected_bundle_sha256: Optional[str] = PINNED_PROVENANCE_BUNDLE_SHA256,
     ) -> "CompiledWasmPolicyGate":
         root = Path(artifacts_dir) if artifacts_dir is not None else DEFAULT_POLICY_ARTIFACTS_DIR
+        pinned_wasm = expected_wasm_sha256 or PINNED_QUEUE_GATE_WASM_SHA256
+        pinned_bundle = expected_bundle_sha256 or PINNED_PROVENANCE_BUNDLE_SHA256
         return cls(
             wasm_path=root / "EMLQueueGate.wasm",
             provenance_bundle_path=root / "sofia_provenance_bundle.json",
             suite_receipt_path=root / "eml_all5_suite_receipt.json",
             artifact_filename="verified_queue_bound.json",
             input_names=("p95_rho", "std_rho"),
-            expected_wasm_sha256=expected_wasm_sha256,
-            expected_bundle_sha256=expected_bundle_sha256,
+            expected_wasm_sha256=pinned_wasm,
+            expected_bundle_sha256=pinned_bundle,
         )
 
     @classmethod
     def load_default_bayes_1pl_gate(
         cls,
         artifacts_dir: Optional[Union[Path, str]] = None,
+        *,
+        expected_wasm_sha256: Optional[str] = PINNED_BAYES_1PL_WASM_SHA256,
+        expected_bundle_sha256: Optional[str] = PINNED_PROVENANCE_BUNDLE_SHA256,
     ) -> "CompiledWasmPolicyGate":
         root = Path(artifacts_dir) if artifacts_dir is not None else DEFAULT_POLICY_ARTIFACTS_DIR
+        pinned_wasm = expected_wasm_sha256 or PINNED_BAYES_1PL_WASM_SHA256
+        pinned_bundle = expected_bundle_sha256 or PINNED_PROVENANCE_BUNDLE_SHA256
         return cls(
             wasm_path=root / "EMLBayes1PLNegLogPost.wasm",
             provenance_bundle_path=root / "sofia_provenance_bundle.json",
             suite_receipt_path=root / "eml_all5_suite_receipt.json",
             artifact_filename="bayes_1pl_neg_logpost_eml.json",
             input_names=("th", "y"),
+            expected_wasm_sha256=pinned_wasm,
+            expected_bundle_sha256=pinned_bundle,
         )
 
     def summary(self) -> Dict[str, Any]:
@@ -578,7 +657,11 @@ class CompiledWasmPolicyGate:
         params_sha = _sha256_bytes(params_raw)
         vals = _extract_policy_inputs(params_raw, self.input_names)
         inputs_q16 = tuple(_quantize_q16_strict(vals))
-        gate_code, margin_q16 = self._exec_wasm_q16(inputs_q16)
+        self._check_disk_not_swapped()
+        if _any_value_outside_bounds(vals, self.input_bounds):
+            gate_code, margin_q16 = GATE_QUARANTINE_OOD, 0
+        else:
+            gate_code, margin_q16 = self._exec_wasm_q16(inputs_q16)
         _require(gate_code in GATE_NAMES, f"WASM_INVALID_GATE_CODE: {gate_code}")
 
         admitted = gate_code == GATE_PASS_STABLE

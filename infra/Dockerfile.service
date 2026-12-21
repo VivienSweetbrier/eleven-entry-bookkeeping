@@ -5,7 +5,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
-RUN groupadd --gid 10001 appuser && \
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends nodejs && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 10001 appuser && \
     useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser
 
 WORKDIR /app
@@ -17,7 +20,8 @@ RUN pip install --no-cache-dir \
     "httpx==0.28.1" \
     "psycopg[binary]==3.2.4"
 
-COPY ledger.py ledger_v2.py nf11_francotrope.py pq_slh_dsa_fips205.py pq_ledger_v2.py cathedral_11e_adapter.py booked_delegation.py causal_owned_storage_vass.py /app/
+COPY ledger.py ledger_v2.py ed25519_strict.py nf11_francotrope.py pq_slh_dsa_fips205.py pq_ledger_v2.py cathedral_11e_adapter.py booked_delegation.py compiled_policy_gate.py causal_owned_storage_vass.py /app/
+COPY policy_artifacts /app/policy_artifacts
 COPY infra/pg_backend.py /app/infra/pg_backend.py
 COPY infra/services /app/infra/services
 

@@ -22,6 +22,7 @@ from cathedral_11e_adapter import (
     CathedralElevenEntryLedger,
     ExternalCheckpointVerifier,
     sign_francotrope_draft,
+    sign_quota_update,
 )
 from ledger_v2 import PartyKeypair, Rejected
 from nf11_francotrope import DelegationMandate
@@ -45,7 +46,22 @@ def main() -> None:
     for kp in (principal_kp, service_kp, agent_kp):
         ledger.book.register_party_public(kp)
     ledger.book.register_account("acct.principal.ops", principal_kp.party_id)
-    ledger.set_account_spend_quota("acct.principal.ops", "USD_CENTS", 30_000)
+    q_ts = "2026-12-14T00:00:00Z"
+    ledger.set_account_spend_quota(
+        "acct.principal.ops",
+        "USD_CENTS",
+        30_000,
+        signed_by_party_id=principal_kp.party_id,
+        quota_signature_hex=sign_quota_update(
+            principal_kp,
+            tenant_id=ledger.book.tenant_id,
+            account_id="acct.principal.ops",
+            unit="USD_CENTS",
+            max_cumulative_minor=30_000,
+            set_at_utc=q_ts,
+        ),
+        set_at_utc=q_ts,
+    )
 
     ledger.book.register_definition(
         "cathedral-policy.v1",

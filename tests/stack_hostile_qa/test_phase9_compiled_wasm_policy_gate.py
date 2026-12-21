@@ -21,8 +21,13 @@ import shutil
 import sqlite3
 from typing import Any, Dict
 
-from fastapi.testclient import TestClient
 import pytest
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
+
+if shutil.which("node") is None:
+    pytest.skip("optional Node.js ('node') runtime not installed for compiled WASM policy gate", allow_module_level=True)
 
 from booked_delegation import (
     ActivationReceipt,
@@ -657,7 +662,8 @@ def test_phase9_ludics_cfg_zero_k4_zero_omega_on_policy_gate() -> None:
     """[PHASE 9] compiled_policy_gate.py and this Phase 9 suite MUST maintain 0 K4 / 0 OMEGA CFG soundness."""
     import contextlib
     import io
-    from code_unfucker import audit_source
+    code_unfucker = pytest.importorskip("code_unfucker")
+    audit_source = code_unfucker.audit_source
     from .conftest import BOOK_DIR
 
     for path in (BOOK_DIR / "compiled_policy_gate.py", Path(__file__).resolve()):

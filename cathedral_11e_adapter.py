@@ -53,6 +53,11 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from ed25519_strict import (
+    validate_ed25519_public_key_bytes,
+    verify_ed25519_strict,
+)
+
 from ledger_v2 import (
     GENESIS_CHAIN_HASH,
     EntryV2,
@@ -100,6 +105,33 @@ def _sign_domain_digest_hex(keypair: PartyKeypair, domain: bytes, digest_sha256:
     return priv.sign(domain + digest.encode("ascii")).hex()
 
 
+def sign_quota_update(
+    keypair: PartyKeypair,
+    *,
+    tenant_id: str,
+    account_id: str,
+    unit: str,
+    max_cumulative_minor: int,
+    set_at_utc: str,
+) -> str:
+    """Sign a Cathedral account spend-quota update out-of-process (Principal or Gate keypair)."""
+    u_norm = _require_non_empty_str(unit, "unit").upper()
+    cap = _require_pos_int_minor(max_cumulative_minor, "max_cumulative_minor")
+    ts = _validate_iso8601_aware(set_at_utc, "set_at_utc")
+    q_digest = _sha256_hex(
+        _canonical_json_dumps(
+            {
+                "tenant_id": _require_non_empty_str(tenant_id, "tenant_id"),
+                "account_id": _require_non_empty_str(account_id, "account_id"),
+                "unit": u_norm,
+                "max_cumulative_minor": cap,
+                "set_at_utc": ts,
+            }
+        )
+    )
+    return _sign_domain_digest_hex(keypair, QUOTA_SIGNING_DOMAIN, q_digest)
+
+
 def _verify_domain_signature(
     public_key_hex: str, domain: bytes, digest_sha256: str, signature_hex: str
 ) -> bool:
@@ -109,10 +141,8 @@ def _verify_domain_signature(
         if len(pub_bytes) != 32 or len(sig_bytes) != 64:
             return False
         digest = _validate_sha256_hex(digest_sha256, "digest_sha256")
-        pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
-        pub.verify(sig_bytes, domain + digest.encode("ascii"))
-        return True
-    except (ValueError, InvalidSignature, Rejected):
+        return verify_ed25519_strict(pub_bytes, sig_bytes, domain + digest.encode("ascii"))
+    except (ValueError, TypeError, InvalidSignature, Rejected):
         return False
 
 
@@ -318,7 +348,7 @@ class ExternalCheckpointVerifier:
         ).lower()
         try:
             pub_bytes = bytes.fromhex(pub_hex)
-            Ed25519PublicKey.from_public_bytes(pub_bytes)
+            validate_ed25519_public_key_bytes(pub_bytes)
         except Exception as exc:
             raise Rejected("ExternalVerifier: invalid pinned_gate_public_key_hex") from exc
         if hashlib.sha256(pub_bytes).hexdigest() != pinned_gate_pubkey_sha256:
@@ -374,7 +404,9 @@ class ExternalCheckpointVerifier:
         self._conn.row_factory = sqlite3.Row
         self._init_db()
         self._history: List[CheckpointAnchor] = []
+        self._history_by_tenant: Dict[str, List[CheckpointAnchor]] = {}
         self._chain_hashes_by_seq: Dict[int, str] = {0: GENESIS_CHAIN_HASH}
+        self._chain_hashes_by_tenant: Dict[str, Dict[int, str]] = {}
         self._load_persisted_state()
 
     def _init_db(self) -> None:
@@ -386,9 +418,8 @@ class ExternalCheckpointVerifier:
         cur.executescript(
             """
             CREATE TABLE IF NOT EXISTS checkpoint_anchors (
-                anchor_seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 tenant_id TEXT NOT NULL,
-                seq_no INTEGER NOT NULL UNIQUE,
+                seq_no INTEGER NOT NULL CHECK (seq_no > 0),
                 tip_entry_id TEXT NOT NULL,
                 tip_receipt_sha256 TEXT NOT NULL,
                 tip_chain_hash TEXT NOT NULL,
@@ -397,12 +428,15 @@ class ExternalCheckpointVerifier:
                 gate_pubkey_sha256 TEXT NOT NULL,
                 anchored_at_utc TEXT NOT NULL,
                 gate_signature_hex TEXT NOT NULL,
-                anchor_sha256 TEXT NOT NULL
+                anchor_sha256 TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, seq_no)
             );
 
             CREATE TABLE IF NOT EXISTS verified_chain_hashes (
-                seq_no INTEGER PRIMARY KEY,
-                chain_hash TEXT NOT NULL
+                tenant_id TEXT NOT NULL,
+                seq_no INTEGER NOT NULL,
+                chain_hash TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, seq_no)
             );
 
             CREATE TRIGGER IF NOT EXISTS checkpoint_anchors_no_update
@@ -430,37 +464,38 @@ class ExternalCheckpointVerifier:
             END;
             """
         )
-        cur.execute(
-            "INSERT OR IGNORE INTO verified_chain_hashes(seq_no, chain_hash) VALUES (0, ?)",
-            (GENESIS_CHAIN_HASH,),
-        )
 
     def _load_persisted_state(self) -> None:
         cur = self._conn.cursor()
-        for row in cur.execute("SELECT seq_no, chain_hash FROM verified_chain_hashes ORDER BY seq_no ASC"):
-            self._chain_hashes_by_seq[int(row["seq_no"])] = row["chain_hash"]
+        for row in cur.execute(
+            "SELECT tenant_id, seq_no, chain_hash FROM verified_chain_hashes ORDER BY tenant_id ASC, seq_no ASC"
+        ):
+            tid = str(row["tenant_id"])
+            seq_val = int(row["seq_no"])
+            self._chain_hashes_by_tenant.setdefault(tid, {0: GENESIS_CHAIN_HASH})[seq_val] = row["chain_hash"]
+            self._chain_hashes_by_seq[seq_val] = row["chain_hash"]
         for row in cur.execute(
             """
             SELECT tenant_id, seq_no, tip_entry_id, tip_receipt_sha256, tip_chain_hash,
                    open_obligations_count, open_obligations_minor, gate_pubkey_sha256,
                    anchored_at_utc, gate_signature_hex
-            FROM checkpoint_anchors ORDER BY anchor_seq ASC
+            FROM checkpoint_anchors ORDER BY rowid ASC
             """
         ):
-            self._history.append(
-                CheckpointAnchor(
-                    tenant_id=row["tenant_id"],
-                    seq_no=int(row["seq_no"]),
-                    tip_entry_id=row["tip_entry_id"],
-                    tip_receipt_sha256=row["tip_receipt_sha256"],
-                    tip_chain_hash=row["tip_chain_hash"],
-                    open_obligations_count=int(row["open_obligations_count"]),
-                    open_obligations_minor=int(row["open_obligations_minor"]),
-                    gate_pubkey_sha256=row["gate_pubkey_sha256"],
-                    anchored_at_utc=row["anchored_at_utc"],
-                    gate_signature_hex=row["gate_signature_hex"],
-                )
+            anc = CheckpointAnchor(
+                tenant_id=row["tenant_id"],
+                seq_no=int(row["seq_no"]),
+                tip_entry_id=row["tip_entry_id"],
+                tip_receipt_sha256=row["tip_receipt_sha256"],
+                tip_chain_hash=row["tip_chain_hash"],
+                open_obligations_count=int(row["open_obligations_count"]),
+                open_obligations_minor=int(row["open_obligations_minor"]),
+                gate_pubkey_sha256=row["gate_pubkey_sha256"],
+                anchored_at_utc=row["anchored_at_utc"],
+                gate_signature_hex=row["gate_signature_hex"],
             )
+            self._history.append(anc)
+            self._history_by_tenant.setdefault(anc.tenant_id, []).append(anc)
 
     def close(self) -> None:
         with self._lock:
@@ -470,6 +505,11 @@ class ExternalCheckpointVerifier:
     def latest(self) -> Optional[CheckpointAnchor]:
         with self._lock:
             return self._history[-1] if self._history else None
+
+    def latest_for_tenant(self, tenant_id: str) -> Optional[CheckpointAnchor]:
+        with self._lock:
+            hist = self._history_by_tenant.get(tenant_id)
+            return hist[-1] if hist else None
 
     def submit_checkpoint(
         self,
@@ -554,10 +594,14 @@ class ExternalCheckpointVerifier:
         self._conn.execute("BEGIN IMMEDIATE;")
         try:
             cur = self._conn.cursor()
+            cur.execute(
+                "INSERT OR IGNORE INTO verified_chain_hashes(tenant_id, seq_no, chain_hash) VALUES (?, 0, ?)",
+                (anchor.tenant_id, GENESIS_CHAIN_HASH),
+            )
             for seq_val, h_val in new_hashes:
                 cur.execute(
-                    "INSERT INTO verified_chain_hashes(seq_no, chain_hash) VALUES (?, ?)",
-                    (seq_val, h_val),
+                    "INSERT INTO verified_chain_hashes(tenant_id, seq_no, chain_hash) VALUES (?, ?, ?)",
+                    (anchor.tenant_id, seq_val, h_val),
                 )
             cur.execute(
                 """
@@ -601,8 +645,10 @@ class ExternalCheckpointVerifier:
         entry_chain_proof: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         self._verify_anchor_gate_auth(anchor)
-        prev_seq = self._history[-1].seq_no if self._history else 0
-        prev_hash = self._chain_hashes_by_seq[prev_seq]
+        tenant_hist = self._history_by_tenant.get(anchor.tenant_id, [])
+        tenant_hashes = self._chain_hashes_by_tenant.get(anchor.tenant_id, {0: GENESIS_CHAIN_HASH})
+        prev_seq = tenant_hist[-1].seq_no if tenant_hist else 0
+        prev_hash = tenant_hashes[prev_seq]
         if anchor.seq_no < prev_seq:
             raise Rejected(
                 f"ExternalVerifier: Rollback detected (anchor seq_no={anchor.seq_no} < {prev_seq})"
@@ -617,7 +663,9 @@ class ExternalCheckpointVerifier:
 
         new_hashes = self._verify_forward_proof(anchor, entry_chain_proof, prev_seq, prev_hash)
         self._persist_checkpoint_locked(anchor, new_hashes)
+        self._chain_hashes_by_tenant.setdefault(anchor.tenant_id, {0: GENESIS_CHAIN_HASH}).update(new_hashes)
         self._chain_hashes_by_seq.update(new_hashes)
+        self._history_by_tenant.setdefault(anchor.tenant_id, []).append(anchor)
         self._history.append(anchor)
         return {
             "accepted": True,
@@ -793,7 +841,7 @@ class CathedralElevenEntryLedger:
         silent post-genesis quota mutations are refused so `w_quota^T M <= Q_max` stays replay-invariant.
         """
         aid = _require_non_empty_str(account_id, "account_id")
-        u = _require_non_empty_str(unit, "unit")
+        u = _require_non_empty_str(unit, "unit").upper()
         cap = _require_pos_int_minor(max_cumulative_minor, "max_cumulative_minor")
         ts = _validate_iso8601_aware(set_at_utc, "set_at_utc") if set_at_utc else _now_utc_iso()
 
@@ -808,29 +856,43 @@ class CathedralElevenEntryLedger:
                         "Policy spend quota is frozen after GENESIS (freeze_quotas_after_genesis=True)"
                     )
 
-            signer = signed_by_party_id or ""
-            if signed_by_party_id is not None:
-                p_row = cur.execute(
-                    "SELECT public_key_hex FROM parties WHERE tenant_id=? AND party_id=?",
-                    (self.book.tenant_id, signed_by_party_id),
-                ).fetchone()
-                if p_row is None:
-                    raise Rejected(f"Unknown quota signer '{signed_by_party_id}'")
-                q_digest = _sha256_hex(
-                    _canonical_json_dumps(
-                        {
-                            "tenant_id": self.book.tenant_id,
-                            "account_id": aid,
-                            "unit": u,
-                            "max_cumulative_minor": cap,
-                            "set_at_utc": ts,
-                        }
-                    )
+            acct_row = cur.execute(
+                "SELECT owner_party_id FROM accounts WHERE tenant_id=? AND account_id=?",
+                (self.book.tenant_id, aid),
+            ).fetchone()
+            if acct_row is None:
+                raise Rejected(f"Cannot set spend quota on unregistered account '{aid}'")
+            allowed_quota_signers = {str(acct_row["owner_party_id"]), self.gate_party_id}
+            if not signed_by_party_id or not quota_signature_hex:
+                raise Rejected(
+                    f"Quota update on '{aid}' requires Ed25519 signature by account owner or Gate ({sorted(allowed_quota_signers)})"
                 )
-                if not _verify_domain_signature(
-                    p_row["public_key_hex"], QUOTA_SIGNING_DOMAIN, q_digest, quota_signature_hex
-                ):
-                    raise Rejected("Invalid Ed25519 signature on quota update")
+            signer = _require_non_empty_str(signed_by_party_id, "signed_by_party_id")
+            if signer not in allowed_quota_signers:
+                raise Rejected(
+                    f"Unauthorized quota signer '{signer}' for account '{aid}'; must be account owner or Gate"
+                )
+            p_row = cur.execute(
+                "SELECT public_key_hex FROM parties WHERE tenant_id=? AND party_id=?",
+                (self.book.tenant_id, signer),
+            ).fetchone()
+            if p_row is None:
+                raise Rejected(f"Unknown quota signer '{signer}'")
+            q_digest = _sha256_hex(
+                _canonical_json_dumps(
+                    {
+                        "tenant_id": self.book.tenant_id,
+                        "account_id": aid,
+                        "unit": u,
+                        "max_cumulative_minor": cap,
+                        "set_at_utc": ts,
+                    }
+                )
+            )
+            if not _verify_domain_signature(
+                p_row["public_key_hex"], QUOTA_SIGNING_DOMAIN, q_digest, quota_signature_hex
+            ):
+                raise Rejected("Invalid Ed25519 signature on quota update")
 
             self.book._begin_immediate()
             try:
@@ -973,13 +1035,14 @@ class CathedralElevenEntryLedger:
             committed = sum(remaining_open + settled_tranches)
         Never drops already-settled tranches when remaining slack on a PARTIAL obligation is forgiven!
         """
+        u_norm = _require_non_empty_str(unit, "unit").upper()
         rows = cur.execute(
             """
             SELECT principal_minor, discharged_minor, discharge_history_json
             FROM obligations
-            WHERE tenant_id=? AND creditor_account=? AND unit=?
+            WHERE tenant_id=? AND creditor_account=? AND UPPER(unit)=?
             """,
-            (tenant_id, account_id, unit),
+            (tenant_id, account_id, u_norm),
         ).fetchall()
         total = 0
         for r in rows:
@@ -997,29 +1060,62 @@ class CathedralElevenEntryLedger:
             cur = self.book._conn.cursor()
             return self._compute_committed_minor_in_tx(cur, self.book.tenant_id, account_id, unit)
 
+    def _check_single_mandate_clock_and_revocation_in_tx(
+        self,
+        cur: sqlite3.Cursor,
+        mid: str,
+        prop_dt: datetime,
+        srv_dt: Optional[datetime],
+        rev_check_dt: datetime,
+        eff_clock_str: Optional[str],
+        proposed_at_utc: str,
+    ) -> None:
+        rev_row = cur.execute(
+            "SELECT revoked_at_utc FROM mandat_revocations WHERE tenant_id=? AND mandate_id=?",
+            (self.book.tenant_id, mid),
+        ).fetchone()
+        if rev_row is not None and rev_check_dt >= _parse_iso_utc(rev_row["revoked_at_utc"]):
+            raise Rejected(
+                f"Mandate '{mid}' revoked at {rev_row['revoked_at_utc']} prior to clock {eff_clock_str or _now_utc_iso()}"
+            )
+        mandate = self.book._load_mandate_in_tx(cur, mid)
+        if mandate is None:
+            return
+        iss_dt = _parse_iso_utc(mandate.issued_at)
+        exp_dt = _parse_iso_utc(mandate.expires_at)
+        if prop_dt < iss_dt or prop_dt >= exp_dt:
+            raise Rejected(
+                f"Proposal timestamp {proposed_at_utc} outside mandate '{mid}' validity window"
+            )
+        if srv_dt is not None and (srv_dt < iss_dt or srv_dt >= exp_dt):
+            raise Rejected(
+                f"Server clock {eff_clock_str} outside mandate '{mid}' validity window "
+                f"[{mandate.issued_at}, {mandate.expires_at})"
+            )
+
     def _check_clock_and_revocations_in_tx(
         self, cur: sqlite3.Cursor, proposal: ActionOpProposal, server_clock_utc: Optional[str]
     ) -> None:
-        if server_clock_utc is None:
-            return
-        srv_dt = _parse_iso_utc(_validate_iso8601_aware(server_clock_utc, "server_clock_utc"))
         prop_dt = _parse_iso_utc(proposal.proposed_at_utc)
-        skew = abs((srv_dt - prop_dt).total_seconds())
-        limit = self.max_clock_skew_seconds if self.max_clock_skew_seconds is not None else 30
-        if skew > limit:
-            raise Rejected(
-                f"Server clock skew exceeded: |server {server_clock_utc} - proposed {proposal.proposed_at_utc}| "
-                f"= {skew:.1f}s > {limit}s (backdating/time-travel refused)"
-            )
-        for mid in proposal.delegation_mandate_ids:
-            rev_row = cur.execute(
-                "SELECT revoked_at_utc FROM mandat_revocations WHERE tenant_id=? AND mandate_id=?",
-                (self.book.tenant_id, mid),
-            ).fetchone()
-            if rev_row is not None and srv_dt >= _parse_iso_utc(rev_row["revoked_at_utc"]):
+        eff_clock_str = server_clock_utc
+        if eff_clock_str is None and self.max_clock_skew_seconds is not None:
+            eff_clock_str = _now_utc_iso()
+        srv_dt: Optional[datetime] = None
+        if eff_clock_str is not None:
+            srv_dt = _parse_iso_utc(_validate_iso8601_aware(eff_clock_str, "server_clock_utc"))
+            skew = abs((srv_dt - prop_dt).total_seconds())
+            limit = self.max_clock_skew_seconds if self.max_clock_skew_seconds is not None else 30
+            if skew > limit:
                 raise Rejected(
-                    f"Mandate '{mid}' revoked at {rev_row['revoked_at_utc']} prior to server clock {server_clock_utc}"
+                    f"Server clock skew exceeded: |server {eff_clock_str} - proposed {proposal.proposed_at_utc}| "
+                    f"= {skew:.1f}s > {limit}s (backdating/time-travel refused)"
                 )
+        live_now_dt = srv_dt if srv_dt is not None else _parse_iso_utc(_now_utc_iso())
+        rev_check_dt = max(prop_dt, live_now_dt)
+        for mid in proposal.delegation_mandate_ids:
+            self._check_single_mandate_clock_and_revocation_in_tx(
+                cur, mid, prop_dt, srv_dt, rev_check_dt, eff_clock_str, proposal.proposed_at_utc
+            )
 
     def _check_policy_tool_allowlist_in_tx(self, cur: sqlite3.Cursor, proposal: ActionOpProposal) -> None:
         if not self.enforce_policy_tool_keys:
@@ -1168,42 +1264,45 @@ class CathedralElevenEntryLedger:
                 )
 
             self._validate_policy_and_clock_in_tx(cur, proposal, server_clock_utc=server_clock_utc)
-
-            quota_row = cur.execute(
-                """
-                SELECT max_cumulative_minor FROM cathedral_account_quotas
-                WHERE tenant_id=? AND account_id=? AND unit=?
-                """,
-                (self.book.tenant_id, proposal.principal_account_id, proposal.unit),
-            ).fetchone()
-            if quota_row is not None:
-                committed = self._compute_committed_minor_in_tx(
-                    cur, self.book.tenant_id, proposal.principal_account_id, proposal.unit
-                )
-                if committed + proposal.budget_minor > int(quota_row["max_cumulative_minor"]):
-                    raise Rejected(
-                        f"Policy quota exceeded on '{proposal.principal_account_id}': "
-                        f"committed {committed} + requested {proposal.budget_minor} > "
-                        f"quota {quota_row['max_cumulative_minor']} {proposal.unit}"
-                    )
+            self._check_account_quota_in_tx(
+                cur, proposal.principal_account_id, proposal.unit, proposal.budget_minor
+            )
 
         return self._build_canonical_decision_draft(proposal, provenance=provenance)
 
     def _check_account_quota_in_tx(
         self, cur: sqlite3.Cursor, account_id: str, unit: str, requested_minor: int
     ) -> None:
+        u_norm = _require_non_empty_str(unit, "unit").upper()
         quota_row = cur.execute(
             """
             SELECT max_cumulative_minor FROM cathedral_account_quotas
-            WHERE tenant_id=? AND account_id=? AND unit=?
+            WHERE tenant_id=? AND account_id=? AND UPPER(unit)=?
             """,
-            (self.book.tenant_id, account_id, unit),
+            (self.book.tenant_id, account_id, u_norm),
         ).fetchone()
         if quota_row is None:
+            other_rows = cur.execute(
+                """
+                SELECT unit FROM cathedral_account_quotas
+                WHERE tenant_id=? AND account_id=?
+                """,
+                (self.book.tenant_id, account_id),
+            ).fetchall()
+            if other_rows:
+                allowed_units = sorted({str(r["unit"]) for r in other_rows})
+                raise Rejected(
+                    f"Policy quota unit mismatch on '{account_id}': unit '{unit}' is not authorized "
+                    f"(configured quota units: {allowed_units})"
+                )
             return
-        committed = self._compute_committed_minor_in_tx(cur, self.book.tenant_id, account_id, unit)
+        committed = self._compute_committed_minor_in_tx(cur, self.book.tenant_id, account_id, u_norm)
         if committed + requested_minor > int(quota_row["max_cumulative_minor"]):
-            raise Rejected("Policy spend quota exceeded at commit time")
+            raise Rejected(
+                f"Policy quota exceeded on '{account_id}': "
+                f"committed {committed} + requested {requested_minor} > "
+                f"quota {quota_row['max_cumulative_minor']} {u_norm}"
+            )
 
     def commit_signed_decision(
         self,

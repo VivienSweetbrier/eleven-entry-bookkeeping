@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query, Request
 import httpx
 from pydantic import BaseModel
 
@@ -14,8 +15,10 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from booked_delegation import _format_utc_iso  # noqa: E402
 from cathedral_11e_adapter import CheckpointAnchor, ExternalCheckpointVerifier  # noqa: E402
-from ledger_v2 import Rejected  # noqa: E402
+from infra.services.request_auth import ServiceRequestAuthenticator, sign_http_request  # noqa: E402
+from ledger_v2 import PartyKeypair, Rejected  # noqa: E402
 
 
 class CheckpointSubmitRequest(BaseModel):
@@ -65,13 +68,39 @@ def _mirror_checkpoint_anchor(pg_checkpoint_store: Any, anchor: CheckpointAnchor
         raise HTTPException(status_code=503, detail=f"Postgres checkpoint mirror failed: {exc}") from exc
 
 
+def _derive_checkpoint_nonce_db(verifier: ExternalCheckpointVerifier, nonce_db_path: Optional[Union[str, Path]]) -> Optional[Path]:
+    if nonce_db_path is not None:
+        return None if str(nonce_db_path) == ":memory:" else Path(nonce_db_path)
+    if verifier.db_path != ":memory:":
+        return Path(verifier.db_path).with_suffix(".nonces.db")
+    return None
+
+
 def create_checkpoint_app(
     verifier: ExternalCheckpointVerifier,
     *,
     pg_checkpoint_store: Any = None,
+    tenant_id: str = "booked-delegation-v1",
+    reader_public_keys_hex: Optional[Iterable[str]] = None,
+    require_read_auth: Optional[bool] = None,
+    nonce_db_path: Optional[Union[str, Path]] = None,
+    clock: Optional[Callable[[], datetime]] = None,
 ) -> FastAPI:
     """Create FastAPI app hosting an isolated ExternalCheckpointVerifier boundary."""
-    app = FastAPI(title="11D Checkpoint Verifier", version="1.1.0")
+    allowed_readers = set()
+    if verifier.pinned_gate_public_key_hex:
+        allowed_readers.add(verifier.pinned_gate_public_key_hex.lower())
+    if reader_public_keys_hex is not None:
+        allowed_readers.update(k.strip().lower() for k in reader_public_keys_hex if k and k.strip())
+    auth_enabled = bool(allowed_readers) if require_read_auth is None else bool(require_read_auth)
+    authenticator = ServiceRequestAuthenticator(
+        allowed_readers,
+        clock=clock,
+        expected_audience=f"checkpoint-verifier:{tenant_id}",
+        require_audience=True,
+        nonce_db_path=_derive_checkpoint_nonce_db(verifier, nonce_db_path),
+    )
+    app = FastAPI(title="11D Checkpoint Verifier", version="1.2.0")
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
@@ -82,8 +111,10 @@ def create_checkpoint_app(
         }
 
     @app.get("/checkpoint/latest")
-    def get_latest() -> Dict[str, Any]:
-        latest = verifier.latest
+    async def get_latest(request: Request, tenant: Optional[str] = Query(default=None)) -> Dict[str, Any]:
+        if auth_enabled:
+            await authenticator.verify_request(request, bucket="reader")
+        latest = verifier.latest_for_tenant(tenant) if tenant else verifier.latest
         return {"latest": asdict(latest) if latest is not None else None}
 
     @app.post("/checkpoint/anchor")
@@ -106,25 +137,51 @@ class RemoteCheckpointClient:
         self,
         base_url: str,
         *,
+        caller_signer: Optional[PartyKeypair] = None,
+        audience: str = "checkpoint-verifier:booked-delegation-v1",
+        clock: Optional[Callable[[], datetime]] = None,
         http_client: Optional[httpx.Client] = None,
         timeout_seconds: float = 5.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        self._caller_signer = caller_signer
+        self._audience = audience.strip()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.timeout_seconds = float(timeout_seconds)
         self._client = http_client
 
-    def _request(self, method: str, path: str, *, json_body: Optional[Dict[str, Any]] = None) -> httpx.Response:
+    def _signed_get_headers(self, path: str) -> Dict[str, str]:
+        if self._caller_signer is None:
+            return {}
+        return sign_http_request(
+            "GET",
+            path,
+            b"",
+            signer=self._caller_signer,
+            timestamp_utc=_format_utc_iso(self._clock()),
+            audience=self._audience,
+        )
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> httpx.Response:
         if self._client is not None:
-            resp = self._client.request(method, f"{self.base_url}{path}", json=json_body)
+            resp = self._client.request(method, f"{self.base_url}{path}", json=json_body, headers=headers)
         else:
             with httpx.Client(timeout=self.timeout_seconds) as client:
-                resp = client.request(method, f"{self.base_url}{path}", json=json_body)
+                resp = client.request(method, f"{self.base_url}{path}", json=json_body, headers=headers)
         return resp
 
     @property
     def latest(self) -> Optional[CheckpointAnchor]:
         try:
-            resp = self._request("GET", "/checkpoint/latest")
+            headers = self._signed_get_headers("/checkpoint/latest")
+            resp = self._request("GET", "/checkpoint/latest", headers=headers)
         except Exception as exc:
             raise Rejected(f"Checkpoint verifier unreachable (fail-closed): {exc}") from exc
         if resp.status_code != 200:

@@ -9,7 +9,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import sys
-from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -88,12 +88,26 @@ def _parse_json_object(body_bytes: bytes) -> Dict[str, Any]:
     return parsed
 
 
+def _map_rejected_error(exc: Rejected) -> HTTPException:
+    msg = str(exc)
+    low = msg.lower()
+    if "unreachable" in low:
+        return HTTPException(status_code=503, detail=msg)
+    if any(tok in low for tok in ("tamper", "rollback", "equivocation", "integrity", "sidecar")):
+        return HTTPException(status_code=409, detail=msg)
+    return HTTPException(status_code=400, detail=msg)
+
+
 def _map_domain_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, HTTPException):
+        return exc
     if isinstance(exc, (AuthorityViolationError, OffBooksBypassError)):
         return HTTPException(status_code=403, detail=str(exc))
-    if isinstance(exc, (DuplicateActionError, LimitExceededError, TimingViolationError)):
+    if isinstance(exc, (DuplicateActionError, LimitExceededError, TimingViolationError, sqlite3.IntegrityError)):
         return HTTPException(status_code=409, detail=str(exc))
-    if isinstance(exc, (Rejected, ValueError, KeyError, TypeError)):
+    if isinstance(exc, Rejected):
+        return _map_rejected_error(exc)
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
         return HTTPException(status_code=400, detail=str(exc))
     return HTTPException(status_code=500, detail=f"Enforcer internal error: {type(exc).__name__}")
 
@@ -171,6 +185,8 @@ def _mandate_from_dict(raw: Mapping[str, Any]) -> BookedMandate:
             required_evidence=tuple(raw.get("required_evidence", ())),
             definition_version=str(raw["definition_version"]),
             signatures=sigs_tuple,
+            instructions_version=str(raw.get("instructions_version", "1.0")),
+            instructions_custodian=raw.get("instructions_custodian"),
         )
     except Exception as exc:
         raise _map_domain_error(exc) from exc
@@ -239,6 +255,8 @@ def _approval_from_dict(raw: Mapping[str, Any]) -> ReleaseApproval:
             gate_decision=str(raw["gate_decision"]),
             approved_at=str(raw["approved_at"]),
             signature_hex=str(raw.get("signature_hex", "")),
+            data_class=raw.get("data_class"),
+            expected_external_effect=raw.get("expected_external_effect"),
         )
     except HTTPException:
         raise
@@ -269,6 +287,14 @@ def _receipt_from_dict(raw: Mapping[str, Any]) -> ExternalExecutionReceipt:
         raise _map_domain_error(exc) from exc
 
 
+def _parse_evidence_hashes(raw_val: Any) -> Tuple[Tuple[str, str], ...]:
+    if not raw_val:
+        return ()
+    if isinstance(raw_val, Mapping):
+        return tuple(sorted((str(k), str(v)) for k, v in raw_val.items()))
+    return tuple(sorted((str(k), str(v)) for k, v in raw_val))
+
+
 def _review_from_dict(raw: Mapping[str, Any]) -> ReviewRecord:
     try:
         return ReviewRecord(
@@ -282,6 +308,7 @@ def _review_from_dict(raw: Mapping[str, Any]) -> ReviewRecord:
             notes=str(raw["notes"]),
             reviewed_at=str(raw["reviewed_at"]),
             signature_hex=str(raw.get("signature_hex", "")),
+            evidence_hashes=_parse_evidence_hashes(raw.get("evidence_hashes")),
         )
     except HTTPException:
         raise
@@ -315,6 +342,7 @@ def _discharge_from_dict(raw: Mapping[str, Any]) -> DischargeRecord:
             reason=str(raw["reason"]),
             discharged_at=str(raw["discharged_at"]),
             signature_hex=str(raw.get("signature_hex", "")),
+            evidence_hashes=_parse_evidence_hashes(raw.get("evidence_hashes")),
         )
     except Exception as exc:
         raise _map_domain_error(exc) from exc
@@ -327,6 +355,97 @@ def _lookup_registered_party_pub(enforcer: BookedDelegationEnforcer, party_id: s
             (enforcer.tenant_id, party_id),
         ).fetchone()
     return None if row is None else str(row["public_key_hex"]).lower()
+
+
+def _lookup_registered_party_info(enforcer: BookedDelegationEnforcer, party_id: str) -> Optional[Tuple[str, str]]:
+    with enforcer.book._lock:
+        row = enforcer.book._conn.execute(
+            "SELECT party_kind, public_key_hex FROM bd_parties WHERE tenant_id=? AND party_id=?",
+            (enforcer.tenant_id, party_id),
+        ).fetchone()
+    return None if row is None else (str(row["party_kind"]), str(row["public_key_hex"]).lower())
+
+
+def _list_registered_tool_pubs(enforcer: BookedDelegationEnforcer) -> List[str]:
+    with enforcer.book._lock:
+        rows = enforcer.book._conn.execute(
+            "SELECT public_key_hex FROM bd_parties WHERE tenant_id=? AND party_kind='tool'",
+            (enforcer.tenant_id,),
+        ).fetchall()
+    return [str(r["public_key_hex"]).lower() for r in rows]
+
+
+class _RemoteToolAuditProxy:
+    """Lightweight read-only view over a remote tool gateway's authenticated /audit/leases response."""
+
+    def __init__(self, tool_name: str, data: Mapping[str, Any]) -> None:
+        self.tool_name = tool_name
+        self.execution_log = list(data.get("execution_log", ()))
+        self.consumed_leases = list(data.get("consumed_leases", ()))
+        self.policy_attestations = list(data.get("policy_attestations", ()))
+
+
+def _fetch_single_remote_tool_proxy(
+    tool_name: str,
+    base_url: str,
+    ledger_signer: PartyKeypair,
+    clock: Callable[[], datetime],
+    http_client: Optional[httpx.Client],
+) -> Tuple[Optional[_RemoteToolAuditProxy], Optional[str]]:
+    path = "/audit/leases"
+    hdrs = sign_http_request(
+        "GET",
+        path,
+        b"",
+        signer=ledger_signer,
+        timestamp_utc=_format_utc_iso(clock()),
+        audience=f"tool-gateway:{tool_name}",
+    )
+    url = f"{base_url.rstrip('/')}{path}"
+    proxy: Optional[_RemoteToolAuditProxy] = None
+    err: Optional[str] = None
+    try:
+        if http_client is not None:
+            resp = http_client.get(url, headers=hdrs)
+        else:
+            with httpx.Client(timeout=5.0) as client:
+                resp = client.get(url, headers=hdrs)
+        if resp.status_code != 200:
+            err = f"Remote tool gateway '{tool_name}' /audit/leases HTTP {resp.status_code}"
+        else:
+            proxy = _RemoteToolAuditProxy(tool_name, resp.json())
+    except Exception as exc:
+        err = f"Remote tool gateway '{tool_name}' unreachable: {type(exc).__name__}"
+    return proxy, err
+
+
+def _fetch_remote_tool_proxies(
+    remote_tool_gateways: Sequence[Tuple[str, str]],
+    ledger_signer: PartyKeypair,
+    clock: Callable[[], datetime],
+    http_client: Optional[httpx.Client] = None,
+) -> Tuple[List[_RemoteToolAuditProxy], List[str]]:
+    proxies: List[_RemoteToolAuditProxy] = []
+    errors: List[str] = []
+    for tool_name, base_url in remote_tool_gateways:
+        proxy, err = _fetch_single_remote_tool_proxy(tool_name, base_url, ledger_signer, clock, http_client)
+        if proxy is not None:
+            proxies.append(proxy)
+        if err is not None:
+            errors.append(err)
+    return proxies, errors
+
+
+def _probe_checkpoint_reachable(enforcer: BookedDelegationEnforcer) -> None:
+    if enforcer.checkpoint_verifier is None:
+        return
+    try:
+        _ = enforcer.checkpoint_verifier.latest
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Checkpoint verifier unreachable (fail-closed): {exc}",
+        ) from exc
 
 
 def _sync_pg_mirror(pg_mirror: Any, enforcer: BookedDelegationEnforcer, fail_closed: bool) -> Optional[Dict[str, Any]]:
@@ -350,18 +469,40 @@ def _restore_sqlite_snapshot(backup_conn: sqlite3.Connection, target_conn: sqlit
         backup_conn.close()
 
 
+def _anchor_deferred_checkpoint_or_restore(
+    enforcer: BookedDelegationEnforcer,
+    ledger_signer: PartyKeypair,
+    backup_conn: sqlite3.Connection,
+) -> None:
+    if enforcer.checkpoint_verifier is None:
+        return
+    try:
+        enforcer._anchor_checkpoint_after_commit(ledger_signer, _format_utc_iso(enforcer._clock()))
+    except Exception as exc:
+        _restore_sqlite_snapshot(backup_conn, enforcer.book._conn)
+        raise HTTPException(
+            status_code=503,
+            detail=f"External checkpoint anchor failed (fail-closed; SQLite restored): {exc}",
+        ) from exc
+
+
 def _run_atomic_mirrored_mutation(
     enforcer: BookedDelegationEnforcer,
     pg_mirror: Any,
+    ledger_signer: PartyKeypair,
     mutate_fn: Callable[[], Any],
 ) -> Tuple[Any, Dict[str, Any]]:
+    _probe_checkpoint_reachable(enforcer)
     backup_conn = sqlite3.connect(":memory:")
     enforcer.book._conn.backup(backup_conn)
+    enforcer._defer_checkpoint = True
     try:
         result = mutate_fn()
     except Exception as exc:
         backup_conn.close()
         raise _map_domain_error(exc) from exc
+    finally:
+        enforcer._defer_checkpoint = False
     try:
         mirror_res = dict(pg_mirror.sync_from_enforcer(enforcer))
     except Exception as exc:
@@ -370,6 +511,7 @@ def _run_atomic_mirrored_mutation(
             status_code=503,
             detail=f"PostgreSQL mirror sync failed (fail-closed; SQLite restored): {exc}",
         ) from exc
+    _anchor_deferred_checkpoint_or_restore(enforcer, ledger_signer, backup_conn)
     backup_conn.close()
     return result, mirror_res
 
@@ -378,9 +520,10 @@ def _execute_mirrored_mutation(
     enforcer: BookedDelegationEnforcer,
     pg_mirror: Any,
     fail_closed_mirror: bool,
+    ledger_signer: PartyKeypair,
     mutate_fn: Callable[[], Any],
 ) -> Tuple[Any, Optional[Dict[str, Any]]]:
-    """Run an enforcer mutation + Postgres mirror atomically; rollback SQLite if fail-closed mirror fails."""
+    """Run an enforcer mutation + Postgres mirror + deferred checkpoint atomically without split-brain deadlock."""
     if pg_mirror is None or not fail_closed_mirror:
         try:
             result = mutate_fn()
@@ -388,7 +531,7 @@ def _execute_mirrored_mutation(
             raise _map_domain_error(exc) from exc
         return result, _sync_pg_mirror(pg_mirror, enforcer, fail_closed_mirror)
     with enforcer.book._lock:
-        result, mirror_res = _run_atomic_mirrored_mutation(enforcer, pg_mirror, mutate_fn)
+        result, mirror_res = _run_atomic_mirrored_mutation(enforcer, pg_mirror, ledger_signer, mutate_fn)
     return result, mirror_res
 
 
@@ -399,6 +542,10 @@ def _register_core_routes(
     authenticator: ServiceRequestAuthenticator,
     pg_mirror: Any,
     require_admin_auth: bool,
+    require_revocation_auth: bool,
+    extra_revocation_pubs: Tuple[str, ...],
+    remote_tool_gateways: Tuple[Tuple[str, str], ...],
+    remote_audit_http_client: Optional[httpx.Client],
 ) -> None:
     @app.get("/health")
     def health() -> Dict[str, Any]:
@@ -411,12 +558,17 @@ def _register_core_routes(
         }
 
     @app.get("/mandates/{mandate_id}/revoked")
-    def check_mandate_revoked(
+    async def check_mandate_revoked(
         mandate_id: str,
+        request: Request,
         nonce: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
+        if require_revocation_auth:
+            oracle_keys = set(extra_revocation_pubs) | set(_list_registered_tool_pubs(enforcer))
+            await authenticator.verify_request(request, extra_allowed_keys=oracle_keys, bucket="oracle")
         if nonce is not None and (not nonce.strip() or len(nonce) > 128):
             raise HTTPException(status_code=400, detail="Invalid revocation query nonce")
+        _probe_checkpoint_reachable(enforcer)
         req_nonce = nonce.strip() if nonce is not None else secrets.token_hex(16)
         try:
             revoked = enforcer.is_mandate_revoked(mandate_id)
@@ -437,8 +589,18 @@ def _register_core_routes(
     @app.post("/audit")
     async def run_audit(request: Request) -> Dict[str, Any]:
         if require_admin_auth:
-            await authenticator.verify_request(request)
-        report = enforcer.audit_book()
+            await authenticator.verify_request(request, bucket="admin")
+        proxies, remote_errors = _fetch_remote_tool_proxies(
+            remote_tool_gateways, ledger_signer, enforcer._clock, remote_audit_http_client
+        )
+        try:
+            report = enforcer.audit_book(protected_tools=proxies)
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+        if remote_errors:
+            report["remote_audit_errors"] = remote_errors
+            report["off_the_books_clean"] = False
+            report["all_ok"] = False
         if pg_mirror is not None:
             report["pg_mirror"] = pg_mirror.status()
         return report
@@ -446,8 +608,11 @@ def _register_core_routes(
     @app.post("/checkpoints/reconcile")
     async def reconcile(request: Request) -> Dict[str, Any]:
         if require_admin_auth:
-            await authenticator.verify_request(request)
-        res = enforcer.reconcile_checkpoints(ledger_signer=ledger_signer)
+            await authenticator.verify_request(request, bucket="admin")
+        try:
+            res = enforcer.reconcile_checkpoints(ledger_signer=ledger_signer)
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
         return {"reconciled": res is not None, "checkpoint": res}
 
     @app.get("/mandates/{mandate_id}/authority")
@@ -457,12 +622,26 @@ def _register_core_routes(
         at_iso: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
         if require_admin_auth:
-            await authenticator.verify_request(request)
+            await authenticator.verify_request(request, bucket="admin")
         try:
             snap = enforcer.authority_at(mandate_id, at_iso=at_iso)
         except Exception as exc:
             raise _map_domain_error(exc) from exc
         return asdict(snap)
+
+
+def _allowed_propose_mandate_pubs(enforcer: BookedDelegationEnforcer, mandate: BookedMandate) -> List[str]:
+    if mandate.delegate_id == mandate.delegator_id:
+        raise HTTPException(status_code=403, detail="Delegator cannot self-delegate mandate proposal")
+    extra_pubs: List[str] = []
+    prin_info = _lookup_registered_party_info(enforcer, mandate.principal_id)
+    if prin_info is not None and prin_info[0] in ("human", "office"):
+        extra_pubs.append(prin_info[1])
+    del_info = _lookup_registered_party_info(enforcer, mandate.delegator_id)
+    if del_info is not None:
+        if del_info[0] in ("human", "office") or mandate.parent_mandate_id is not None:
+            extra_pubs.append(del_info[1])
+    return extra_pubs
 
 
 def _register_mandate_routes(
@@ -475,7 +654,7 @@ def _register_mandate_routes(
 ) -> None:
     @app.post("/parties/register")
     async def register_party(request: Request) -> Dict[str, Any]:
-        body_bytes, _ = await authenticator.verify_request(request)
+        body_bytes, _ = await authenticator.verify_request(request, bucket="admin")
         body = _parse_json_object(body_bytes)
 
         def _do_register() -> Dict[str, Any]:
@@ -489,7 +668,9 @@ def _register_mandate_routes(
                 enforcer.bind_tool_party(str(bound_tool), str(body["party_id"]))
             return jwk
 
-        jwk, mirror_res = _execute_mirrored_mutation(enforcer, pg_mirror, fail_closed_mirror, _do_register)
+        jwk, mirror_res = _execute_mirrored_mutation(
+            enforcer, pg_mirror, fail_closed_mirror, ledger_signer, _do_register
+        )
         return {"registered": True, "party_id": str(body["party_id"]), "jwk": jwk, "pg_mirror": mirror_res}
 
     @app.post("/mandates/propose")
@@ -497,20 +678,17 @@ def _register_mandate_routes(
         body_bytes = await request.body()
         body = _parse_json_object(body_bytes)
         mandate = _mandate_from_dict(body.get("mandate", body))
-        extra_pubs = [
-            pub
-            for pid in (mandate.principal_id, mandate.delegator_id)
-            if (pub := _lookup_registered_party_pub(enforcer, pid)) is not None
-        ]
+        extra_pubs = _allowed_propose_mandate_pubs(enforcer, mandate)
         authenticator.verify_headers(
             method=request.method,
             path=request_target_with_query(request),
             body_bytes=body_bytes,
             headers=request.headers,
             extra_allowed_keys=extra_pubs,
+            bucket="auto",
         )
         res, mirror_res = _execute_mirrored_mutation(
-            enforcer, pg_mirror, fail_closed_mirror, lambda: enforcer.propose_mandate(mandate)
+            enforcer, pg_mirror, fail_closed_mirror, ledger_signer, lambda: enforcer.propose_mandate(mandate)
         )
         res["pg_mirror"] = mirror_res
         return res
@@ -523,6 +701,7 @@ def _register_mandate_routes(
             enforcer,
             pg_mirror,
             fail_closed_mirror,
+            ledger_signer,
             lambda: enforcer.issue_mandate(mandate, ledger_signer=ledger_signer),
         )
         res["pg_mirror"] = mirror_res
@@ -539,6 +718,7 @@ def _register_mandate_routes(
                 path=request_target_with_query(request),
                 body_bytes=body_bytes,
                 headers=request.headers,
+                bucket="admin",
             )
         activation = _activation_from_dict(body.get("activation", body))
         if sign_as_enforcer:
@@ -547,6 +727,7 @@ def _register_mandate_routes(
             enforcer,
             pg_mirror,
             fail_closed_mirror,
+            ledger_signer,
             lambda: enforcer.activate_mandate(activation, ledger_signer=ledger_signer),
         )
         res["pg_mirror"] = mirror_res
@@ -577,6 +758,7 @@ def _register_action_routes(
             body_bytes=body_bytes,
             headers=request.headers,
             extra_allowed_keys=extra_keys,
+            bucket="auto",
         )
         approval_raw = body.get("approval")
         approval = _approval_from_dict(approval_raw) if isinstance(approval_raw, Mapping) else None
@@ -587,6 +769,7 @@ def _register_action_routes(
             enforcer,
             pg_mirror,
             fail_closed_mirror,
+            ledger_signer,
             lambda: enforcer.propose_and_mint_lease(
                 proposal,
                 approval=approval,
@@ -608,6 +791,7 @@ def _register_action_routes(
             enforcer,
             pg_mirror,
             fail_closed_mirror,
+            ledger_signer,
             lambda: enforcer.record_execution_receipt(
                 receipt,
                 escalation_approval=esc,
@@ -625,6 +809,7 @@ def _register_action_routes(
             enforcer,
             pg_mirror,
             fail_closed_mirror,
+            ledger_signer,
             lambda: enforcer.record_review(review, ledger_signer=ledger_signer),
         )
         res["pg_mirror"] = mirror_res
@@ -638,6 +823,7 @@ def _register_action_routes(
             enforcer,
             pg_mirror,
             fail_closed_mirror,
+            ledger_signer,
             lambda: enforcer.revoke_or_suspend(notice, ledger_signer=ledger_signer),
         )
         res["pg_mirror"] = mirror_res
@@ -651,10 +837,19 @@ def _register_action_routes(
             enforcer,
             pg_mirror,
             fail_closed_mirror,
+            ledger_signer,
             lambda: enforcer.discharge_action(discharge, ledger_signer=ledger_signer),
         )
         res["pg_mirror"] = mirror_res
         return res
+
+
+def _derive_enforcer_nonce_db(enforcer: BookedDelegationEnforcer, nonce_db_path: Optional[Union[str, Path]]) -> Optional[Path]:
+    if nonce_db_path is not None:
+        return None if str(nonce_db_path) == ":memory:" else Path(nonce_db_path)
+    if enforcer.book.db_path != ":memory:":
+        return Path(enforcer.book.db_path).with_suffix(".nonces.db")
+    return None
 
 
 def create_enforcer_app(
@@ -663,21 +858,42 @@ def create_enforcer_app(
     ledger_signer: PartyKeypair,
     pg_mirror: Any = None,
     admin_public_keys_hex: Optional[Iterable[str]] = None,
+    revocation_caller_public_keys_hex: Optional[Iterable[str]] = None,
+    remote_tool_gateways: Optional[Sequence[Tuple[str, str]]] = None,
+    remote_audit_http_client: Optional[httpx.Client] = None,
     fail_closed_mirror: bool = True,
     require_admin_auth: bool = True,
+    require_revocation_auth: bool = True,
+    nonce_db_path: Optional[Union[str, Path]] = None,
 ) -> FastAPI:
     """Create FastAPI app hosting BookedDelegationEnforcer control plane, Postgres mirror & signed oracle."""
     allowed_admins = {ledger_signer.public_key_hex.lower()}
     if admin_public_keys_hex is not None:
         allowed_admins.update(k.strip().lower() for k in admin_public_keys_hex if k and k.strip())
+    extra_rev_pubs = tuple(
+        sorted({k.strip().lower() for k in (revocation_caller_public_keys_hex or ()) if k and k.strip()})
+    )
+    gw_tuples = tuple((str(t).strip(), str(u).strip()) for t, u in (remote_tool_gateways or ()) if t and u)
     authenticator = ServiceRequestAuthenticator(
         allowed_admins,
         clock=enforcer._clock,
         expected_audience=f"{enforcer.enforcer_id}:{enforcer.tenant_id}",
         require_audience=True,
+        nonce_db_path=_derive_enforcer_nonce_db(enforcer, nonce_db_path),
     )
-    app = FastAPI(title="11D Booked Delegation Enforcer", version="2.0.0")
-    _register_core_routes(app, enforcer, ledger_signer, authenticator, pg_mirror, require_admin_auth)
+    app = FastAPI(title="11D Booked Delegation Enforcer", version="2.1.0")
+    _register_core_routes(
+        app,
+        enforcer,
+        ledger_signer,
+        authenticator,
+        pg_mirror,
+        require_admin_auth,
+        require_revocation_auth,
+        extra_rev_pubs,
+        gw_tuples,
+        remote_audit_http_client,
+    )
     _register_mandate_routes(app, enforcer, ledger_signer, authenticator, pg_mirror, fail_closed_mirror)
     _register_action_routes(app, enforcer, ledger_signer, authenticator, pg_mirror, fail_closed_mirror)
     return app
@@ -760,6 +976,7 @@ def make_http_revocation_checker(
     enforcer_public_key_hex: Optional[str] = None,
     expected_enforcer_id: Optional[str] = None,
     expected_tenant_id: Optional[str] = None,
+    caller_signer: Optional[PartyKeypair] = None,
     max_response_age_seconds: int = 30,
     clock: Optional[Callable[[], datetime]] = None,
     http_client: Optional[httpx.Client] = None,
@@ -768,15 +985,29 @@ def make_http_revocation_checker(
     """Build a fail-closed, nonce-bound Ed25519-verified remote revocation checker."""
     root = base_url.rstrip("/")
     clk = clock or (lambda: datetime.now(timezone.utc))
+    aud_enforcer = expected_enforcer_id or "enforcer.prod"
+    aud_tenant = expected_tenant_id or "booked-delegation-v1"
+    oracle_audience = f"{aud_enforcer}:{aud_tenant}"
 
     def _query(mandate_id: str, req_nonce: str) -> httpx.Response:
         safe_id = quote(mandate_id, safe="")
-        url = f"{root}/mandates/{safe_id}/revoked"
+        rel_path = f"/mandates/{safe_id}/revoked?nonce={req_nonce}"
+        headers: Dict[str, str] = {}
+        if caller_signer is not None:
+            headers = sign_http_request(
+                "GET",
+                rel_path,
+                b"",
+                signer=caller_signer,
+                timestamp_utc=_format_utc_iso(clk()),
+                audience=oracle_audience,
+            )
+        url = f"{root}{rel_path}"
         if http_client is not None:
-            resp = http_client.get(url, params={"nonce": req_nonce})
+            resp = http_client.get(url, headers=headers)
         else:
             with httpx.Client(timeout=timeout_seconds) as client:
-                resp = client.get(url, params={"nonce": req_nonce})
+                resp = client.get(url, headers=headers)
         return resp
 
     def _check(mandate_id: str) -> bool:

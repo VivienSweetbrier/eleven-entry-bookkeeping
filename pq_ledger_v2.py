@@ -311,8 +311,7 @@ class PQKeyBinding:
         return _sha256_hex(_canonical_json_dumps(self.payload_dict()))
 
     def verify_dual_signatures(self) -> bool:
-        from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from ed25519_strict import verify_ed25519_strict
 
         if self.pq_algorithm != slh.ALG_NAME:
             return False
@@ -326,10 +325,11 @@ class PQKeyBinding:
                 return False
             if len(pq_pub) != slh.PK_BYTES or len(pq_sig) != slh.SIG_BYTES:
                 return False
-            Ed25519PublicKey.from_public_bytes(ed_pub).verify(
-                ed_sig, ED25519_BINDING_DOMAIN + digest.encode("ascii")
-            )
-        except (ValueError, InvalidSignature):
+            if not verify_ed25519_strict(
+                ed_pub, ed_sig, ED25519_BINDING_DOMAIN + digest.encode("ascii")
+            ):
+                return False
+        except (ValueError, TypeError):
             return False
 
         return slh.slh_verify(
@@ -561,70 +561,144 @@ class PostQuantumBook(lv2.BookV2):
         pq_sigs = pq_entry.pq_signatures_dict()
 
         with self._lock:
-            # First inspect Axis 9 suite & PQ signatures before committing base entry
-            cur = self._conn.cursor()
-            suite = self._resolve_definition_crypto_suite(cur, e.definition_version)
-
-            if suite == SUITE_HYBRID_PQ_V1:
-                deb_row = cur.execute(
-                    "SELECT owner_party_id FROM accounts WHERE tenant_id=? AND account_id=?",
-                    (self.tenant_id, e.debit_account),
-                ).fetchone()
-                cred_row = cur.execute(
-                    "SELECT owner_party_id FROM accounts WHERE tenant_id=? AND account_id=?",
-                    (self.tenant_id, e.credit_account),
-                ).fetchone()
-                if deb_row is None or cred_row is None:
-                    raise Rejected(
-                        f"Axes 1 & 2 unknown account: debit={e.debit_account!r}, credit={e.credit_account!r}"
-                    )
-                needed = {deb_row["owner_party_id"], cred_row["owner_party_id"]}
-                required_signers = needed | set(e.consent) | {e.author}
-                receipt_hex = e.receipt()
-
-                for pid in sorted(required_signers):
-                    b_row = cur.execute(
-                        "SELECT slh_dsa_public_key_hex FROM pq_party_bindings WHERE tenant_id=? AND party_id=?",
-                        (self.tenant_id, pid),
-                    ).fetchone()
-                    if b_row is None:
-                        raise Rejected(
-                            f"Axis 9 suite '{SUITE_HYBRID_PQ_V1}' requires PQKeyBinding for party '{pid}'"
-                        )
-                    sig_hex = pq_sigs.get(pid)
-                    if not sig_hex:
-                        raise Rejected(
-                            f"Missing NIST FIPS 205 SLH-DSA-SHA2-128f signature for required party '{pid}' "
-                            f"(downgrade / strip refused under '{e.definition_version}')"
-                        )
-                    if not verify_slh_dsa_receipt_signature(
-                        b_row["slh_dsa_public_key_hex"], receipt_hex, sig_hex
-                    ):
-                        raise Rejected(
-                            f"NIST FIPS 205 SLH-DSA-SHA2-128f signature verification failed for '{pid}'"
-                        )
-            elif pq_sigs:
-                # Even on a classical definition, if optional PQ signatures are attached, verify them!
-                receipt_hex = e.receipt()
-                for pid, sig_hex in pq_sigs.items():
-                    b_row = cur.execute(
-                        "SELECT slh_dsa_public_key_hex FROM pq_party_bindings WHERE tenant_id=? AND party_id=?",
-                        (self.tenant_id, pid),
-                    ).fetchone()
-                    if b_row is None or not verify_slh_dsa_receipt_signature(
-                        b_row["slh_dsa_public_key_hex"], receipt_hex, sig_hex
-                    ):
-                        raise Rejected(f"Invalid optional SLH-DSA signature from '{pid}'")
-
-            # Delegate all 11 classical axes + Ed25519 + obligation checks to BookV2.post()
-            base_res = super().post(e)
-            seq_no = int(base_res["seq_no"])
-            base_chain_hash = str(base_res["chain_hash"])
-
             self._begin_immediate()
             try:
-                cur2 = self._conn.cursor()
-                prev_row = cur2.execute(
+                cur = self._conn.cursor()
+                suite = self._resolve_definition_crypto_suite(cur, e.definition_version)
+                receipt_hex = e.receipt()
+
+                if suite == SUITE_HYBRID_PQ_V1:
+                    deb_row = cur.execute(
+                        "SELECT owner_party_id FROM accounts WHERE tenant_id=? AND account_id=?",
+                        (self.tenant_id, e.debit_account),
+                    ).fetchone()
+                    cred_row = cur.execute(
+                        "SELECT owner_party_id FROM accounts WHERE tenant_id=? AND account_id=?",
+                        (self.tenant_id, e.credit_account),
+                    ).fetchone()
+                    if deb_row is None or cred_row is None:
+                        raise Rejected(
+                            f"Axes 1 & 2 unknown account: debit={e.debit_account!r}, credit={e.credit_account!r}"
+                        )
+                    needed = {deb_row["owner_party_id"], cred_row["owner_party_id"]}
+                    required_signers = needed | set(e.consent) | {e.author}
+
+                    for pid in sorted(required_signers):
+                        b_row = cur.execute(
+                            "SELECT slh_dsa_public_key_hex FROM pq_party_bindings WHERE tenant_id=? AND party_id=?",
+                            (self.tenant_id, pid),
+                        ).fetchone()
+                        if b_row is None:
+                            raise Rejected(
+                                f"Axis 9 suite '{SUITE_HYBRID_PQ_V1}' requires PQKeyBinding for party '{pid}'"
+                            )
+                        sig_hex = pq_sigs.get(pid)
+                        if not sig_hex:
+                            raise Rejected(
+                                f"Missing NIST FIPS 205 SLH-DSA-SHA2-128f signature for required party '{pid}' "
+                                f"(downgrade / strip refused under '{e.definition_version}')"
+                            )
+                        if not verify_slh_dsa_receipt_signature(
+                            b_row["slh_dsa_public_key_hex"], receipt_hex, sig_hex
+                        ):
+                            raise Rejected(
+                                f"NIST FIPS 205 SLH-DSA-SHA2-128f signature verification failed for '{pid}'"
+                            )
+                    # Reject any extra / forged / unbound PQ signatures under hybrid suite
+                    for extra_pid, extra_sig in pq_sigs.items():
+                        if extra_pid not in required_signers:
+                            b_row = cur.execute(
+                                "SELECT slh_dsa_public_key_hex FROM pq_party_bindings WHERE tenant_id=? AND party_id=?",
+                                (self.tenant_id, extra_pid),
+                            ).fetchone()
+                            if b_row is None or not verify_slh_dsa_receipt_signature(
+                                b_row["slh_dsa_public_key_hex"], receipt_hex, extra_sig
+                            ):
+                                raise Rejected(
+                                    f"Invalid or unbound extra SLH-DSA signature from '{extra_pid}'"
+                                )
+                elif pq_sigs:
+                    # Even on a classical definition, if optional PQ signatures are attached, verify them!
+                    for pid, sig_hex in pq_sigs.items():
+                        b_row = cur.execute(
+                            "SELECT slh_dsa_public_key_hex FROM pq_party_bindings WHERE tenant_id=? AND party_id=?",
+                            (self.tenant_id, pid),
+                        ).fetchone()
+                        if b_row is None or not verify_slh_dsa_receipt_signature(
+                            b_row["slh_dsa_public_key_hex"], receipt_hex, sig_hex
+                        ):
+                            raise Rejected(f"Invalid optional SLH-DSA signature from '{pid}'")
+
+                # Single atomic transaction for all 11 classical axes + obligations + PQ seal
+                ob_update = self._validate_in_tx(cur, e)
+                tail = cur.execute(
+                    "SELECT seq_no, chain_hash FROM entries WHERE tenant_id=? ORDER BY seq_no DESC LIMIT 1",
+                    (self.tenant_id,),
+                ).fetchone()
+                seq_no = 1 if tail is None else int(tail["seq_no"]) + 1
+                prev_chain = GENESIS_CHAIN_HASH if tail is None else tail["chain_hash"]
+
+                can_json = e.canonical_json()
+                sigs_json = _canonical_json_dumps(e.signatures_dict())
+                base_chain_hash = self._compute_chain_hash(prev_chain, seq_no, receipt_hex, sigs_json)
+
+                cur.execute(
+                    """
+                    INSERT INTO entries(
+                        tenant_id, seq_no, entry_id, canonical_json,
+                        receipt_sha256, signatures_json, prev_chain_hash,
+                        chain_hash, posted_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        self.tenant_id,
+                        seq_no,
+                        e.entry_id,
+                        can_json,
+                        receipt_hex,
+                        sigs_json,
+                        prev_chain,
+                        base_chain_hash,
+                        _now_utc_iso(),
+                    ),
+                )
+
+                if ob_update is not None:
+                    if ob_update["mode"] == "INSERT":
+                        cur.execute(
+                            """
+                            INSERT INTO obligations(
+                                tenant_id, obligation_entry_id, creditor_account,
+                                debtor_account, unit, principal_minor,
+                                discharged_minor, status, discharge_history_json
+                            ) VALUES (?, ?, ?, ?, ?, ?, 0, 'OPEN', '[]')
+                            """,
+                            (
+                                self.tenant_id,
+                                ob_update["obligation_entry_id"],
+                                ob_update["creditor_account"],
+                                ob_update["debtor_account"],
+                                ob_update["unit"],
+                                ob_update["principal_minor"],
+                            ),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            UPDATE obligations
+                            SET discharged_minor=?, status=?, discharge_history_json=?
+                            WHERE tenant_id=? AND obligation_entry_id=?
+                            """,
+                            (
+                                ob_update["discharged_minor"],
+                                ob_update["status"],
+                                _canonical_json_dumps(ob_update["history"]),
+                                self.tenant_id,
+                                ob_update["obligation_entry_id"],
+                            ),
+                        )
+
+                prev_row = cur.execute(
                     "SELECT pq_seal_hash FROM pq_entry_seals WHERE tenant_id=? AND seq_no=?",
                     (self.tenant_id, seq_no - 1),
                 ).fetchone()
@@ -633,8 +707,7 @@ class PostQuantumBook(lv2.BookV2):
                 elif prev_row is not None:
                     prev_pq_seal = prev_row["pq_seal_hash"]
                 else:
-                    # Seamless upgrade from a pre-existing BookV2 DB that had historical rows 1..seq_no-1
-                    prev_chain_row = cur2.execute(
+                    prev_chain_row = cur.execute(
                         "SELECT chain_hash FROM entries WHERE tenant_id=? AND seq_no=?",
                         (self.tenant_id, seq_no - 1),
                     ).fetchone()
@@ -645,7 +718,7 @@ class PostQuantumBook(lv2.BookV2):
                 pq_seal = self._compute_pq_seal_hash(
                     prev_pq_seal, seq_no, base_chain_hash, suite, pq_sigs_sha
                 )
-                cur2.execute(
+                cur.execute(
                     """
                     INSERT INTO pq_entry_seals(
                         tenant_id, seq_no, entry_id, crypto_suite,
@@ -669,7 +742,11 @@ class PostQuantumBook(lv2.BookV2):
                 raise
 
             return {
-                **base_res,
+                "seq_no": seq_no,
+                "entry_id": e.entry_id,
+                "receipt_sha256": receipt_hex,
+                "prev_chain_hash": prev_chain,
+                "chain_hash": base_chain_hash,
                 "crypto_suite": suite,
                 "pq_algorithm": slh.ALG_NAME if suite == SUITE_HYBRID_PQ_V1 else "none",
                 "pq_seal_hash": pq_seal,
@@ -781,8 +858,25 @@ class PostQuantumBook(lv2.BookV2):
                             errors.append(
                                 f"seq {seq} ({eid}): invalid SLH-DSA-SHA2-128f signature from '{pid}'"
                             )
+                    for extra_pid, extra_sig in pq_sigs.items():
+                        if extra_pid not in req_signers:
+                            pq_pk = bindings_map.get(extra_pid)
+                            if not pq_pk or not verify_slh_dsa_receipt_signature(
+                                pq_pk, er["receipt_sha256"], extra_sig
+                            ):
+                                errors.append(
+                                    f"seq {seq} ({eid}): invalid or unbound extra SLH-DSA signature from '{extra_pid}'"
+                                )
                     pq_verified += 1
                 else:
+                    for opt_pid, opt_sig in pq_sigs.items():
+                        pq_pk = bindings_map.get(opt_pid)
+                        if not pq_pk or not verify_slh_dsa_receipt_signature(
+                            pq_pk, er["receipt_sha256"], opt_sig
+                        ):
+                            errors.append(
+                                f"seq {seq} ({eid}): invalid optional SLH-DSA signature from '{opt_pid}'"
+                            )
                     classical_verified += 1
 
         return PQVerificationReport(

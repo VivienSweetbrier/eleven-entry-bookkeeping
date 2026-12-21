@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import asdict
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ import secrets
 import sqlite3
 import sys
 import threading
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import FastAPI, HTTPException, Request
@@ -24,9 +25,12 @@ if str(_ROOT) not in sys.path:
 from booked_delegation import (  # noqa: E402
     AuthorityViolationError,
     LimitExceededError,
+    _format_utc_iso,
     sign_domain_digest,
     verify_domain_digest,
 )
+from cathedral_11e_adapter import _parse_iso_utc  # noqa: E402
+from ed25519_strict import validate_ed25519_public_key_bytes  # noqa: E402
 from infra.services.request_auth import ServiceRequestAuthenticator, sign_http_request  # noqa: E402
 from causal_owned_storage_vass import (  # noqa: E402
     COS_PLACES,
@@ -90,7 +94,7 @@ def _validate_ed25519_pub_hex(val: Any, field_name: str) -> str:
     raw_str = _require_non_empty_str(val, field_name).lower()
     hex_val = _require_hex64(raw_str, field_name)
     try:
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(hex_val))
+        validate_ed25519_public_key_bytes(bytes.fromhex(hex_val))
     except Exception as exc:
         raise Rejected(f"{field_name} is not a valid Ed25519 public key") from exc
     return hex_val
@@ -393,6 +397,8 @@ class PersistentCausalStorageVASS:
         self.receipts: List[CausalVassReceipt] = []
         self.head_causal_hash = GENESIS_CAUSAL_HASH
         self._slabs_by_step: Dict[int, MerkleStorageSlab] = {}
+        self._committed_slots: int = 0
+        self._last_ts_dt: Optional[datetime] = None
         try:
             self._init_schema()
             self._bootstrap_or_reload(
@@ -604,6 +610,10 @@ class PersistentCausalStorageVASS:
         self.head_causal_hash = str(report["head_causal_hash"])
         self.marking = dict(report["final_marking"])
         self._slabs_by_step = slabs
+        self._committed_slots = sum(
+            int(r.block_count or 0) for r in receipts if r.transition_kind == "COMMIT_OWNED_SLAB"
+        )
+        self._last_ts_dt = _parse_iso_utc(receipts[-1].timestamp_utc) if receipts else None
 
     def _bootstrap_or_reload(
         self,
@@ -687,9 +697,17 @@ class PersistentCausalStorageVASS:
         self.marking = nxt_marking
         self.head_causal_hash = rec.causal_hash
         self.receipts.append(rec)
+        self._last_ts_dt = _parse_iso_utc(rec.timestamp_utc)
+        if rec.transition_kind == "COMMIT_OWNED_SLAB" and rec.block_count is not None:
+            self._committed_slots += rec.block_count
         if slab is not None:
             self._slabs_by_step[rec.step_no] = slab
         return rec
+
+    def _check_monotonic_ts(self, ts_clean: str, transition_kind: str) -> None:
+        ts_dt = _parse_iso_utc(ts_clean)
+        if self._last_ts_dt is not None and ts_dt < self._last_ts_dt:
+            raise Rejected(f"Non-monotonic VASS timestamp on {transition_kind}: {ts_clean}")
 
     def _build_owner_receipt(
         self,
@@ -702,6 +720,7 @@ class PersistentCausalStorageVASS:
         block_count: Optional[int] = None,
     ) -> Tuple[CausalVassReceipt, Dict[str, int]]:
         ts_clean = _validate_iso8601_aware(timestamp_utc, "timestamp_utc")
+        self._check_monotonic_ts(ts_clean, transition_kind)
         if actor_signer.party_id != self.owner_id or actor_signer.public_key_hex.lower() != self.owner_pub_hex:
             raise AuthorityViolationError(f"Only owner '{self.owner_id}' with pinned key may execute {transition_kind}")
         nxt = {p: self.marking[p] + delta[p] for p in COS_PLACES}
@@ -784,6 +803,11 @@ class PersistentCausalStorageVASS:
             "p_blocks_owned": 0,
         }
         with self._lock:
+            uncommitted_slots = self.marking["p_blocks_owned"] - self._committed_slots
+            if slab.block_count > self.b_max or slab.block_count > uncommitted_slots:
+                raise LimitExceededError(
+                    f"Committed block_count ({slab.block_count}) exceeds uncommitted slots ({uncommitted_slots}) or b_max ({self.b_max})"
+                )
             rec, nxt = self._build_owner_receipt(
                 transition_kind="COMMIT_OWNED_SLAB",
                 delta=delta,
@@ -829,6 +853,12 @@ class PersistentCausalStorageVASS:
             "p_blocks_owned": -sl,
         }
         with self._lock:
+            self._check_monotonic_ts(ts_clean, "FORGIVE_ABORT")
+            uncommitted_slots = self.marking["p_blocks_owned"] - self._committed_slots
+            if sl > uncommitted_slots:
+                raise LimitExceededError(
+                    f"FORGIVE_ABORT cannot release {sl} slots when only {uncommitted_slots} uncommitted slots exist"
+                )
             nxt = {p: self.marking[p] + delta[p] for p in COS_PLACES}
             step_no = len(self.receipts) + 1
             payload = _compute_step_payload(
@@ -1013,6 +1043,14 @@ def sign_vass_request(
     )
 
 
+def _derive_vass_nonce_db(store: PersistentCausalStorageVASS, nonce_db_path: Optional[Union[str, Path]]) -> Optional[Path]:
+    if nonce_db_path is not None:
+        return None if str(nonce_db_path) == ":memory:" else Path(nonce_db_path)
+    if store.db_path != ":memory:":
+        return Path(store.db_path).with_suffix(".nonces.db")
+    return None
+
+
 def create_storage_vass_app(
     store: PersistentCausalStorageVASS,
     *,
@@ -1020,6 +1058,7 @@ def create_storage_vass_app(
     principal_pub_hex: str,
     authorized_caller_public_keys_hex: Optional[Sequence[str]] = None,
     require_caller_auth: bool = True,
+    nonce_db_path: Optional[Union[str, Path]] = None,
 ) -> FastAPI:
     """Create FastAPI app hosting PersistentCausalStorageVASS with Ed25519 caller auth."""
     clean_prin_pub = _validate_ed25519_pub_hex(principal_pub_hex, "principal_pub_hex")
@@ -1039,8 +1078,9 @@ def create_storage_vass_app(
         allowed_callers,
         expected_audience=f"storage-vass:{store.owner_id}",
         require_audience=True,
+        nonce_db_path=_derive_vass_nonce_db(store, nonce_db_path),
     )
-    app = FastAPI(title="Causal Owned-Storage VASS Service", version="2.0.0")
+    app = FastAPI(title="Causal Owned-Storage VASS Service", version="2.1.0")
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
@@ -1063,11 +1103,15 @@ def create_storage_vass_app(
         return _http_forgive(store, req, clean_prin_pub)
 
     @app.get("/vass/chain")
-    def get_chain() -> Dict[str, Any]:
+    async def get_chain(request: Request) -> Dict[str, Any]:
+        if require_caller_auth:
+            await authenticator.verify_request(request)
         return store.chain_snapshot()
 
     @app.post("/vass/challenge")
-    def challenge(req: ChallengeRequest) -> Dict[str, Any]:
+    async def challenge(req: ChallengeRequest, request: Request) -> Dict[str, Any]:
+        if require_caller_auth:
+            await authenticator.verify_request(request)
         return _http_challenge(store, req, owner_signer)
 
     return app
@@ -1086,6 +1130,9 @@ class RemoteStorageChallengeClient:
         *,
         expected_owner_pub_hex: str,
         expected_principal_pub_hex: Optional[str] = None,
+        caller_signer: Optional[PartyKeypair] = None,
+        audience: str = "storage-vass:storage.owner",
+        clock: Optional[Callable[[], datetime]] = None,
         http_client: Optional[httpx.Client] = None,
         timeout_seconds: float = 5.0,
     ) -> None:
@@ -1098,15 +1145,36 @@ class RemoteStorageChallengeClient:
             if expected_principal_pub_hex is not None
             else None
         )
+        self._caller_signer = caller_signer
+        self._audience = audience.strip()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._client = http_client
         self.timeout_seconds = float(timeout_seconds)
 
+    def _build_signed_headers(self, method: str, path: str, body_bytes: bytes, has_json: bool) -> Dict[str, str]:
+        hdrs: Dict[str, str] = {}
+        if self._caller_signer is not None:
+            hdrs = sign_vass_request(
+                method,
+                path,
+                body_bytes,
+                signer=self._caller_signer,
+                audience=self._audience,
+                timestamp_utc=_format_utc_iso(self._clock()),
+            )
+        if has_json:
+            hdrs["Content-Type"] = "application/json"
+        return hdrs
+
     def _request(self, method: str, path: str, *, json_body: Optional[Dict[str, Any]] = None) -> httpx.Response:
+        body_bytes = json.dumps(json_body, separators=(",", ":")).encode("utf-8") if json_body is not None else b""
+        hdrs = self._build_signed_headers(method, path, body_bytes, json_body is not None)
+        url = f"{self.base_url}{path}"
         if self._client is not None:
-            resp = self._client.request(method, f"{self.base_url}{path}", json=json_body)
+            resp = self._client.request(method, url, content=body_bytes, headers=hdrs)
         else:
             with httpx.Client(timeout=self.timeout_seconds) as client:
-                resp = client.request(method, f"{self.base_url}{path}", json=json_body)
+                resp = client.request(method, url, content=body_bytes, headers=hdrs)
         return resp
 
     def _safe_json_request(

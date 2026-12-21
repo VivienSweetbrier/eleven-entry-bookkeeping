@@ -5,9 +5,10 @@ from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
 import secrets
+import sqlite3
 import sys
 import threading
-from typing import Callable, Dict, Iterable, Mapping, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, Mapping, Optional, Set, Tuple, Union
 
 from fastapi import HTTPException, Request
 
@@ -27,9 +28,9 @@ HEADER_SIGNATURE = "X-Sweetbrier-Signature"
 HEADER_AUDIENCE = "X-Sweetbrier-Audience"
 
 _GLOBAL_NONCE_LOCK = threading.Lock()
-_GLOBAL_SEEN_NONCES: Dict[Tuple[str, str], float] = {}
+_GLOBAL_SEEN_NONCES_BY_BUCKET: Dict[str, Dict[Tuple[str, str], float]] = {}
 _DEFAULT_MAX_NONCE_ENTRIES = 10000
-_MAX_GLOBAL_NONCES = 50000
+_MAX_GLOBAL_NONCES_PER_BUCKET = 50000
 
 
 def _normalize_utc(dt: datetime) -> datetime:
@@ -132,8 +133,94 @@ def _enforce_nonce_capacity(store: Dict[Tuple[str, str], float], max_entries: in
         raise HTTPException(status_code=429, detail="Signed request nonce anti-replay cache saturated")
 
 
+class _PersistentNonceStore:
+    """SQLite-WAL persistent nonce store shared across process restarts and multi-worker processes."""
+
+    def __init__(self, db_path: Union[str, Path]) -> None:
+        self.db_path = str(db_path)
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(
+            self.db_path, check_same_thread=False, isolation_level=None, timeout=10.0
+        )
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        cur = self._conn.cursor()
+        cur.execute("PRAGMA busy_timeout=5000;")
+        cur.execute("PRAGMA journal_mode=WAL;")
+        cur.execute("PRAGMA synchronous=FULL;")
+        cur.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS auth_nonces (
+                bucket TEXT NOT NULL,
+                pubkey_hex TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                seen_epoch REAL NOT NULL,
+                PRIMARY KEY (pubkey_hex, nonce)
+            );
+            CREATE INDEX IF NOT EXISTS idx_auth_nonces_bucket_seen
+                ON auth_nonces(bucket, seen_epoch);
+            """
+        )
+
+    def _rollback_quietly(self) -> None:
+        try:
+            self._conn.execute("ROLLBACK;")
+        except sqlite3.Error:
+            pass
+
+    def record_once(
+        self,
+        *,
+        bucket: str,
+        pubkey_hex: str,
+        nonce: str,
+        now_epoch: float,
+        cutoff: float,
+        max_entries: int,
+    ) -> None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                cur = self._conn.cursor()
+                cur.execute(
+                    "DELETE FROM auth_nonces WHERE bucket=? AND seen_epoch < ?",
+                    (bucket, cutoff),
+                )
+                dup = cur.execute(
+                    "SELECT 1 FROM auth_nonces WHERE pubkey_hex=? AND nonce=?",
+                    (pubkey_hex, nonce),
+                ).fetchone()
+                if dup is not None:
+                    raise HTTPException(status_code=403, detail="Replayed signed request nonce refused")
+                cnt = int(
+                    cur.execute(
+                        "SELECT COUNT(*) FROM auth_nonces WHERE bucket=?",
+                        (bucket,),
+                    ).fetchone()[0]
+                )
+                if cnt >= max_entries:
+                    raise HTTPException(
+                        status_code=429,
+                        detail="Signed request nonce anti-replay cache saturated",
+                    )
+                cur.execute(
+                    "INSERT INTO auth_nonces(bucket, pubkey_hex, nonce, seen_epoch) VALUES (?, ?, ?, ?)",
+                    (bucket, pubkey_hex, nonce, now_epoch),
+                )
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._rollback_quietly()
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
 class ServiceRequestAuthenticator:
-    """Fail-closed Ed25519 HTTP request verifier with query, audience, and cross-service anti-replay protection."""
+    """Fail-closed Ed25519 HTTP request verifier with query, audience, persistent, and bucket-isolated anti-replay."""
 
     def __init__(
         self,
@@ -145,6 +232,7 @@ class ServiceRequestAuthenticator:
         expected_audience: str = "",
         require_audience: Optional[bool] = None,
         max_nonce_entries: int = _DEFAULT_MAX_NONCE_ENTRIES,
+        nonce_db_path: Optional[Union[str, Path]] = None,
     ) -> None:
         self._allowed: Set[str] = {k.strip().lower() for k in allowed_public_keys_hex if k and k.strip()}
         self._domain = domain
@@ -154,27 +242,53 @@ class ServiceRequestAuthenticator:
         self._require_audience = bool(self._expected_audience) if require_audience is None else bool(require_audience)
         self._max_nonce_entries = max(1, int(max_nonce_entries))
         self._lock = threading.Lock()
-        self._seen_nonces: Dict[Tuple[str, str], float] = {}
+        self._seen_by_bucket: Dict[str, Dict[Tuple[str, str], float]] = {}
+        self._persistent_store: Optional[_PersistentNonceStore] = (
+            _PersistentNonceStore(nonce_db_path)
+            if nonce_db_path is not None and str(nonce_db_path) != ":memory:"
+            else None
+        )
 
-    def _record_nonce_once(self, pubkey_hex: str, nonce: str, now_utc: datetime) -> None:
+    def _record_memory_nonce(self, bucket: str, nonce_key: Tuple[str, str], now_epoch: float, cutoff: float) -> None:
+        with self._lock, _GLOBAL_NONCE_LOCK:
+            local_bucket = self._seen_by_bucket.setdefault(bucket, {})
+            global_bucket = _GLOBAL_SEEN_NONCES_BY_BUCKET.setdefault(bucket, {})
+            _prune_nonce_map(local_bucket, cutoff)
+            _prune_nonce_map(global_bucket, cutoff)
+            if any(nonce_key in bmap for bmap in self._seen_by_bucket.values()) or any(
+                nonce_key in bmap for bmap in _GLOBAL_SEEN_NONCES_BY_BUCKET.values()
+            ):
+                raise HTTPException(status_code=403, detail="Replayed signed request nonce refused")
+            _enforce_nonce_capacity(local_bucket, self._max_nonce_entries)
+            _enforce_nonce_capacity(global_bucket, _MAX_GLOBAL_NONCES_PER_BUCKET)
+            local_bucket[nonce_key] = now_epoch
+            global_bucket[nonce_key] = now_epoch
+
+    def _record_nonce_once(self, pubkey_hex: str, nonce: str, now_utc: datetime, *, bucket: str = "default") -> None:
         now_epoch = now_utc.timestamp()
         cutoff = now_epoch - float(self._max_skew_seconds * 2)
-        nonce_key = (pubkey_hex, nonce)
-        with self._lock, _GLOBAL_NONCE_LOCK:
-            _prune_nonce_map(self._seen_nonces, cutoff)
-            _prune_nonce_map(_GLOBAL_SEEN_NONCES, cutoff)
-            if nonce_key in self._seen_nonces or nonce_key in _GLOBAL_SEEN_NONCES:
-                raise HTTPException(status_code=403, detail="Replayed signed request nonce refused")
-            _enforce_nonce_capacity(self._seen_nonces, self._max_nonce_entries)
-            _enforce_nonce_capacity(_GLOBAL_SEEN_NONCES, _MAX_GLOBAL_NONCES)
-            self._seen_nonces[nonce_key] = now_epoch
-            _GLOBAL_SEEN_NONCES[nonce_key] = now_epoch
+        if self._persistent_store is not None:
+            self._persistent_store.record_once(
+                bucket=bucket,
+                pubkey_hex=pubkey_hex,
+                nonce=nonce,
+                now_epoch=now_epoch,
+                cutoff=cutoff,
+                max_entries=self._max_nonce_entries,
+            )
+            return
+        self._record_memory_nonce(bucket, (pubkey_hex, nonce), now_epoch, cutoff)
 
     def _validate_audience_header(self, audience: str) -> None:
         if (self._require_audience or self._expected_audience) and not audience:
             raise HTTPException(status_code=401, detail="Missing required X-Sweetbrier-Audience header")
         if audience and self._expected_audience and audience != self._expected_audience:
             raise HTTPException(status_code=403, detail="Signed request audience mismatch (cross-service blocked)")
+
+    def _resolve_bucket(self, bucket: str, pubkey: str) -> str:
+        if bucket == "auto":
+            return "admin" if pubkey in self._allowed else "actor"
+        return bucket
 
     def verify_headers(
         self,
@@ -184,6 +298,7 @@ class ServiceRequestAuthenticator:
         body_bytes: bytes,
         headers: Mapping[str, str],
         extra_allowed_keys: Iterable[str] = (),
+        bucket: str = "default",
     ) -> str:
         """Verify Ed25519 request headers (method, path+query, audience, body, freshness, nonce)."""
         pubkey = _header_ci(headers, HEADER_KEY).lower()
@@ -207,7 +322,7 @@ class ServiceRequestAuthenticator:
         if not verify_domain_digest(pubkey, self._domain, digest, sig_hex):
             raise HTTPException(status_code=403, detail="Invalid Ed25519 request signature")
 
-        self._record_nonce_once(pubkey, nonce, now_utc)
+        self._record_nonce_once(pubkey, nonce, now_utc, bucket=self._resolve_bucket(bucket, pubkey))
         return pubkey
 
     async def verify_request(
@@ -215,6 +330,7 @@ class ServiceRequestAuthenticator:
         request: Request,
         *,
         extra_allowed_keys: Iterable[str] = (),
+        bucket: str = "default",
     ) -> Tuple[bytes, str]:
         """Read FastAPI request body and enforce Ed25519 authentication over path+query."""
         body_bytes = await request.body()
@@ -224,5 +340,6 @@ class ServiceRequestAuthenticator:
             body_bytes=body_bytes,
             headers=request.headers,
             extra_allowed_keys=extra_allowed_keys,
+            bucket=bucket,
         )
         return body_bytes, signer_pub

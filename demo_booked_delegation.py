@@ -72,7 +72,7 @@ def main() -> int:
     enforcer.register_party_public(christopher, "human")
     enforcer.register_party_public(custodian, "custodian")
     enforcer.register_party_public(dash, "llm")
-    enforcer.register_party_public(mail_kp, "tool")
+    enforcer.register_party_public(mail_kp, "tool", bound_tool_name="mail.send")
     mail_sink = CapabilityProtectedMailSink(mail_kp, enforcer_kp.public_key_hex, clock=clock)
 
     t0 = clock_box[0]
@@ -147,7 +147,8 @@ def main() -> int:
     recipient, subject, body = "colleague@example.org", "Delegation Enforcer Live", "Zero ambient authority; capability-bound SMTP."
     payload = canonical_mail_payload(recipient, subject, body)
     art_hash = hashlib.sha256(payload).hexdigest()
-    param_hash = _sha(f"{recipient}:{subject}")
+    param_bytes = f"{recipient}:{subject}".encode("utf-8")
+    param_hash = hashlib.sha256(param_bytes).hexdigest()
 
     prop = ActionProposal(
         action_id="act-demo-01",
@@ -183,7 +184,14 @@ def main() -> int:
     ).with_signature(christopher)
 
     token = enforcer.propose_and_mint_lease(prop, approval=app, enforcer_signer=enforcer_kp)
-    receipt = mail_sink.send_mail(token, recipient=recipient, subject=subject, body=body, actual_cost_minor=20)
+    receipt = mail_sink.send_mail(
+        token,
+        recipient=recipient,
+        subject=subject,
+        body=body,
+        parameters_bytes=param_bytes,
+        actual_cost_minor=20,
+    )
     enforcer.record_execution_receipt(receipt, ledger_signer=enforcer_kp)
     enforcer.record_review(
         ReviewRecord(
@@ -226,7 +234,7 @@ def main() -> int:
 
     # A2: Token replay attack
     try:
-        mail_sink.send_mail(token, recipient=recipient, subject=subject, body=body)
+        mail_sink.send_mail(token, recipient=recipient, subject=subject, body=body, parameters_bytes=param_bytes)
     except OffBooksBypassError as exc:
         blocked.append(("§9.1 Capability Token Replay", str(exc)))
 

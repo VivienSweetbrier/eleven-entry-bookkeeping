@@ -5,7 +5,7 @@ import base64
 from dataclasses import asdict
 from pathlib import Path
 import sys
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Optional, Union
 
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, StrictInt
@@ -27,7 +27,7 @@ class ToolInvokeRequest(BaseModel):
     token: Dict[str, Any]
     payload_b64: str
     parameters_b64: Optional[str] = None
-    actual_cost_minor: StrictInt = 0
+    actual_cost_minor: Optional[StrictInt] = None
 
 
 def _require_strict_int(val: Any, field_name: str, *, min_value: int = 0) -> int:
@@ -64,7 +64,9 @@ def _token_from_dict(data: Dict[str, Any]) -> ExecutionCapabilityToken:
         raise HTTPException(status_code=400, detail=f"Malformed ExecutionCapabilityToken: {exc}") from exc
 
 
-def _mirror_tool_receipt(pg_tool_store: Any, receipt_dict: Dict[str, Any]) -> None:
+def _mirror_tool_receipt(
+    pg_tool_store: Any, receipt_dict: Dict[str, Any], tool: CapabilityProtectedTool
+) -> None:
     if pg_tool_store is None:
         return
     pg_tool_store.record_consumed_lease(
@@ -85,6 +87,32 @@ def _mirror_tool_receipt(pg_tool_store: Any, receipt_dict: Dict[str, Any]) -> No
         int(receipt_dict["actual_cost_minor"]),
         receipt_dict["executed_at"],
     )
+    for att in tool.policy_attestations:
+        if att.get("lease_id") == receipt_dict["lease_id"]:
+            pg_tool_store.record_policy_attestation(
+                lease_id=str(att["lease_id"]),
+                action_id=str(att["action_id"]),
+                mandate_id=str(att["mandate_id"]),
+                tool_name=str(att["tool_name"]),
+                module_name=str(att["module_name"]),
+                gate_code=int(att["gate_code"]),
+                gate_name=str(att["gate_name"]),
+                margin_q16=int(att["margin_q16"]),
+                wasm_sha256=str(att["wasm_sha256"]),
+                bundle_sha256=str(att["bundle_sha256"]),
+                rea_evidence_id=str(att["rea_evidence_id"]),
+                graphify_source=str(att["graphify_source"]),
+                decision_sha256=str(att["decision_sha256"]),
+                attested_at=str(att["attested_at"]),
+            )
+
+
+def _derive_tool_nonce_db(tool: CapabilityProtectedTool, nonce_db_path: Optional[Union[str, Path]]) -> Optional[Path]:
+    if nonce_db_path is not None:
+        return None if str(nonce_db_path) == ":memory:" else Path(nonce_db_path)
+    if tool.db_path != ":memory:":
+        return Path(tool.db_path).with_suffix(".nonces.db")
+    return None
 
 
 def create_tool_gateway_app(
@@ -94,6 +122,7 @@ def create_tool_gateway_app(
     auditor_public_keys_hex: Optional[Iterable[str]] = None,
     require_audit_auth: bool = True,
     pg_tool_store: Any = None,
+    nonce_db_path: Optional[Union[str, Path]] = None,
 ) -> FastAPI:
     """Create FastAPI gateway enforcing capability tokens and authenticated lease audits."""
     allowed_auditors = {
@@ -107,8 +136,9 @@ def create_tool_gateway_app(
         clock=tool._clock,
         expected_audience=f"tool-gateway:{tool.tool_name}",
         require_audience=True,
+        nonce_db_path=_derive_tool_nonce_db(tool, nonce_db_path),
     )
-    app = FastAPI(title="11D Tool Gateway", version="2.0.0")
+    app = FastAPI(title="11D Tool Gateway", version="2.1.0")
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
@@ -137,7 +167,7 @@ def create_tool_gateway_app(
                 status_code=403,
                 detail=f"Capability token enforcer_id '{tok.enforcer_id}' does not match pinned '{expected_enforcer_id}'",
             )
-        if req.actual_cost_minor < 0:
+        if req.actual_cost_minor is not None and req.actual_cost_minor < 0:
             raise HTTPException(status_code=400, detail="actual_cost_minor must be >= 0")
         try:
             payload = base64.b64decode(req.payload_b64, validate=True)
@@ -158,7 +188,7 @@ def create_tool_gateway_app(
         except (OffBooksBypassError, Rejected) as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         receipt_dict = asdict(receipt)
-        _mirror_tool_receipt(pg_tool_store, receipt_dict)
+        _mirror_tool_receipt(pg_tool_store, receipt_dict, tool)
         return receipt_dict
 
     return app

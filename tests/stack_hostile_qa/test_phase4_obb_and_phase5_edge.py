@@ -12,13 +12,18 @@ import re
 import sys
 import zipfile
 
-from flask import Flask
 import pytest
 
-from .conftest import REPOS
+pytest.importorskip("flask")
+from flask import Flask  # noqa: E402
+
+from .conftest import REPOS  # noqa: E402
 
 OBB_DIR = REPOS["one-big-backend"]
 BB_DIR = REPOS["bulletin_board"]
+
+if not (OBB_DIR.is_dir() and BB_DIR.is_dir()):
+    pytest.skip("optional sibling repos one-big-backend / bulletin_board not present", allow_module_level=True)
 
 
 def _load_module_isolated(mod_name: str, path: Path, extra_sys_path: Path | None = None):
