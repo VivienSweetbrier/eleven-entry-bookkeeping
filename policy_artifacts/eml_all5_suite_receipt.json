@@ -1,0 +1,342 @@
+{
+  "attestation": "probabilistic_structural",
+  "artifacts_verified": 5,
+  "all_passed": true,
+  "artifacts": {
+    "verified_queue_bound.json": {
+      "module_name": "EMLQueueGate",
+      "title": "Corrected Heavy-Tailed Weibull Queue Stability Bound",
+      "source_eml_sha256": "a64e3a0051531aa0c6dd11cc6dda494c2145b983dcf509de686c1bb6fdc58d1c",
+      "ir_sha256": "715ed44a2daa73c3b0fa988732996a9431bb4c2de02513cab4588cb3c7974f51",
+      "opcodes_used": [
+        0
+      ],
+      "uses_eml_signed": false,
+      "subdivisions": 1,
+      "bounds": [
+        0.05,
+        1.8
+      ],
+      "threshold": 1.0,
+      "no_int32_overflow": true,
+      "eps_cert_real": 5.366573121377329e-05,
+      "eps_cert_ulps": 4,
+      "in_domain_probes": 25,
+      "concrete_backend_holonomy": {
+        "max_ulp_diff_sim_vs_gcc": 0,
+        "max_ulp_diff_sim_vs_wasm": 0,
+        "frobenius_holonomy_sq": 0.0,
+        "exact_zero_holonomy": true
+      },
+      "real_oracle_holonomy": {
+        "max_abs_diff_python_vs_r461": 0.0,
+        "max_float64_vs_50digit_iv_gap": 0.0,
+        "all_inside_mpmath_iv_1e14": true,
+        "all_q16_enclosed_by_certified_iv": true
+      },
+      "q1616_accuracy": {
+        "max_abs_err": 3.113134738264023e-05,
+        "rmse": 1.976077069585108e-05,
+        "all_within_eps_cert": true,
+        "false_safe_count": 0,
+        "false_reject_count": 0,
+        "ood_quarantined_all_backends": true
+      },
+      "duran_b1_ols_comparison": {
+        "b1_rmse": 0.0007410238425904966,
+        "b1_max_abs_err": 0.0019088735430590198,
+        "q16_rmse": 1.976077069585108e-05,
+        "q16_max_abs_err": 3.113134738264023e-05,
+        "excess_ratio_rmse": 37.49974401282233,
+        "excess_ratio_max_err": 61.31676601069521,
+        "genuine_nonlinear_excess": false
+      },
+      "artifact_sizes_bytes": {
+        "wasm": 658,
+        "sophy_c": 4636,
+        "linoleum": 7816,
+        "st018_armv3": 4236,
+        "n64_mips": 3525,
+        "hoon": 6125
+      },
+      "artifact_sha256": {
+        "wasm": "e6d274b98d0e584377d75f8cb290e79ffbab45d5010ddedf6cf7edf06f1ae523",
+        "sophy_c": "35b690fe7de57429c777dcdc77b76f7822c7da5366b6c8b8a54f9fe110e0f077",
+        "linoleum": "e6e69cdb523397c1e0bceaba7c518b20b4160890a338dcee6c8e4be06d9e2049",
+        "st018_armv3": "83e2b21989a2ef6ff2f57358456eca13c062076d2d58045af5245b7e6de121a5",
+        "n64_mips": "793b35cf358991de8b3ccce6e6834cdb422c0a0f7935ed853fbc51758ddc8d71",
+        "hoon": "edac55591e0d0d3393dd41d1f32d27fa97a394a2813dd97ca4ae0f42c36fdca7"
+      },
+      "all_gates_pass": true
+    },
+    "weibull_survival_lowered_eml.json": {
+      "module_name": "EMLWeibullSurvival",
+      "title": "Discovered Weibull Survival S(t) (Lowered {EXP,LN}->EML)",
+      "source_eml_sha256": "ddeba5f8b05d891443102edb7c019ee9ad76ca45b7007e1c0f838100c28dcfb5",
+      "ir_sha256": "ede02467e9ff326bf4775a1611132d6d8c2f92dbe8f712a57bc8f7960dd1fe93",
+      "opcodes_used": [
+        0
+      ],
+      "uses_eml_signed": false,
+      "subdivisions": 8,
+      "bounds": [
+        0.05,
+        7.5
+      ],
+      "threshold": 0.6778832179315559,
+      "no_int32_overflow": true,
+      "eps_cert_real": 0.00026485698592673007,
+      "eps_cert_ulps": 18,
+      "in_domain_probes": 5,
+      "concrete_backend_holonomy": {
+        "max_ulp_diff_sim_vs_gcc": 0,
+        "max_ulp_diff_sim_vs_wasm": 0,
+        "frobenius_holonomy_sq": 0.0,
+        "exact_zero_holonomy": true
+      },
+      "real_oracle_holonomy": {
+        "max_abs_diff_python_vs_r461": 0.0,
+        "max_float64_vs_50digit_iv_gap": 1.3877787807814457e-17,
+        "all_inside_mpmath_iv_1e14": true,
+        "all_q16_enclosed_by_certified_iv": true
+      },
+      "q1616_accuracy": {
+        "max_abs_err": 5.6875931911698485e-05,
+        "rmse": 4.338465088792035e-05,
+        "all_within_eps_cert": true,
+        "false_safe_count": 0,
+        "false_reject_count": 0,
+        "ood_quarantined_all_backends": true
+      },
+      "duran_b1_ols_comparison": {
+        "b1_rmse": 0.12471998233530976,
+        "b1_max_abs_err": 0.17820452662461142,
+        "q16_rmse": 4.338465088792035e-05,
+        "q16_max_abs_err": 5.6875931911698485e-05,
+        "excess_ratio_rmse": 2874.7490133667466,
+        "excess_ratio_max_err": 3133.215063645534,
+        "genuine_nonlinear_excess": true
+      },
+      "artifact_sizes_bytes": {
+        "wasm": 1339,
+        "sophy_c": 8586,
+        "linoleum": 20154,
+        "st018_armv3": 11365,
+        "n64_mips": 8889,
+        "hoon": 9897
+      },
+      "artifact_sha256": {
+        "wasm": "f9aa12ab6063098bf060260ae2a710e7b1b4274043a9202aed3b03bb84a3129b",
+        "sophy_c": "88e492d9077f550b39af50cd8df57add3d55ffeaa3666688b617031ff4e0ca66",
+        "linoleum": "96e93e1f543a24da10d6199fd41da9ec09288af43423d09f4c2e6e9749cc2082",
+        "st018_armv3": "c1b7cf350dc5ae7b4c2ece6f4b825673a26f92face40d52ef7ec8bafb436c7c1",
+        "n64_mips": "28a28283ea591f8c9ddfd77f4d0df984b827bef2d098e280484c9a14ab60a989",
+        "hoon": "9d23bd9dfa0c269c475bf2cf6cc289c15ab0f7b66d75f6b53338527d44647247"
+      },
+      "all_gates_pass": true
+    },
+    "irt_2pl_typed_eml.json": {
+      "module_name": "EMLIRT2PL",
+      "title": "Discovered 2PL IRT Curve (Python Typed-EML)",
+      "source_eml_sha256": "152155d509bcd6c2638f4459bb2ce1f6c56dd2cfe8bcde1f0acf3ff1bf9e831d",
+      "ir_sha256": "ea445fab1ac675de1756d711ec6764096de160f55ae731f2d8b6f78773d5d4f3",
+      "opcodes_used": [
+        0
+      ],
+      "uses_eml_signed": false,
+      "subdivisions": 16,
+      "bounds": [
+        -5.0,
+        5.0
+      ],
+      "threshold": 0.5512292809417634,
+      "no_int32_overflow": true,
+      "eps_cert_real": 0.0030860851689519498,
+      "eps_cert_ulps": 203,
+      "in_domain_probes": 5,
+      "concrete_backend_holonomy": {
+        "max_ulp_diff_sim_vs_gcc": 0,
+        "max_ulp_diff_sim_vs_wasm": 0,
+        "frobenius_holonomy_sq": 0.0,
+        "exact_zero_holonomy": true
+      },
+      "real_oracle_holonomy": {
+        "max_abs_diff_python_vs_r461": 0.0,
+        "max_float64_vs_50digit_iv_gap": 0.0,
+        "all_inside_mpmath_iv_1e14": true,
+        "all_q16_enclosed_by_certified_iv": true
+      },
+      "q1616_accuracy": {
+        "max_abs_err": 1.5315219269340652e-05,
+        "rmse": 9.988649197712545e-06,
+        "all_within_eps_cert": true,
+        "false_safe_count": 0,
+        "false_reject_count": 0,
+        "ood_quarantined_all_backends": true
+      },
+      "duran_b1_ols_comparison": {
+        "b1_rmse": 0.15802003955429775,
+        "b1_max_abs_err": 0.23141442097709042,
+        "q16_rmse": 9.988649197712545e-06,
+        "q16_max_abs_err": 1.5315219269340652e-05,
+        "excess_ratio_rmse": 15819.960880244467,
+        "excess_ratio_max_err": 15110.09518749471,
+        "genuine_nonlinear_excess": true
+      },
+      "artifact_sizes_bytes": {
+        "wasm": 975,
+        "sophy_c": 6548,
+        "linoleum": 13346,
+        "st018_armv3": 7545,
+        "n64_mips": 6171,
+        "hoon": 7956
+      },
+      "artifact_sha256": {
+        "wasm": "6fce505273b4559a2c89a390f8744d3b849526250be906a33b7f8f1a4c5aff39",
+        "sophy_c": "511fedfd9cf2cce5ed15629a647cf4ff7440f54de77e8e2d9573f16af447097a",
+        "linoleum": "40861b4d03dc1f071f396af03c721cd086d777e1a02a0fc996987fa5ca3f08dd",
+        "st018_armv3": "857c0f1a7212133597778b88688d459d48b82224ff5a41c25c405feb897003d1",
+        "n64_mips": "7ecff53e3c514622d034c7985f407bdf54749bbebeed0b2505c73827017eeb72",
+        "hoon": "a2fe0bd0fd503cd75d5336cca61490f88d62fb479775a4451cf6a1777b876771"
+      },
+      "all_gates_pass": true
+    },
+    "bayes_1pl_neg_logpost_eml.json": {
+      "module_name": "EMLBayes1PLNegLogPost",
+      "title": "Discovered Bayes 1PL Neg-Log-Posterior Energy (-log p, Lowered->EML)",
+      "source_eml_sha256": "8d72ac35b335b69baa969e247dc3b969546716f241855533d6203687a0c4c028",
+      "ir_sha256": "0e191b824d050b7258d78bfb27113122cff676969f514fe239c732db6596280b",
+      "opcodes_used": [
+        0,
+        1,
+        2
+      ],
+      "uses_eml_signed": true,
+      "subdivisions": 16,
+      "bounds": [
+        -3.8,
+        3.8
+      ],
+      "threshold": 19.2906067693362,
+      "no_int32_overflow": true,
+      "eps_cert_real": 0.003438193689608813,
+      "eps_cert_ulps": 226,
+      "in_domain_probes": 25,
+      "concrete_backend_holonomy": {
+        "max_ulp_diff_sim_vs_gcc": 0,
+        "max_ulp_diff_sim_vs_wasm": 0,
+        "frobenius_holonomy_sq": 0.0,
+        "exact_zero_holonomy": true
+      },
+      "real_oracle_holonomy": {
+        "max_abs_diff_python_vs_r461": 0.0,
+        "max_float64_vs_50digit_iv_gap": 0.0,
+        "all_inside_mpmath_iv_1e14": true,
+        "all_q16_enclosed_by_certified_iv": true
+      },
+      "q1616_accuracy": {
+        "max_abs_err": 0.0013493932459667235,
+        "rmse": 0.0003520493600982043,
+        "all_within_eps_cert": true,
+        "false_safe_count": 0,
+        "false_reject_count": 0,
+        "ood_quarantined_all_backends": true
+      },
+      "duran_b1_ols_comparison": {
+        "b1_rmse": 8.83383203847134,
+        "b1_max_abs_err": 26.118652464643603,
+        "q16_rmse": 0.0003520493600982043,
+        "q16_max_abs_err": 0.0013493932459667235,
+        "excess_ratio_rmse": 25092.59507248398,
+        "excess_ratio_max_err": 19355.849410622955,
+        "genuine_nonlinear_excess": true
+      },
+      "artifact_sizes_bytes": {
+        "wasm": 1928,
+        "sophy_c": 11795,
+        "linoleum": 32571,
+        "st018_armv3": 17612,
+        "n64_mips": 12551,
+        "hoon": 13079
+      },
+      "artifact_sha256": {
+        "wasm": "79b2df91efa4cae2fca1068e8b73735c90c214ed11efda82b56c1c140baab95c",
+        "sophy_c": "2c7fb2054f6533a08bd944e7ec13a9ae48f1911b3d7f5c7a4a49c78d90f1fea9",
+        "linoleum": "c4f52c021e8c1bccc5e2d477cda49a0c91e87572fe443827ee23ddb67a87e6d3",
+        "st018_armv3": "4e02c07a2058e29724c9a873511afc5acccc662c91a01589d8d275178a99d92d",
+        "n64_mips": "6a180b105ad71be0476f00ab415014ddf1cac62c0dd5ffbca72079dc222ba452",
+        "hoon": "6dc9272feeeb838e4d811b55d76da7c7032236b2423d720d8ab615ed8699c999"
+      },
+      "all_gates_pass": true
+    },
+    "double_well_2d_typed_eml.json": {
+      "module_name": "EMLDoubleWell2D",
+      "title": "Discovered 2D Double-Well Cobordism Energy (Python Typed-EML)",
+      "source_eml_sha256": "865bd04ba43f745c7af537f854844b1c9c13d29dfe531699eb4ddff538194a5f",
+      "ir_sha256": "716ba81e8658fb5f3ee595be6b5006c349f1d830be496a7bb7c83f498f2a69c8",
+      "opcodes_used": [
+        0,
+        1,
+        2
+      ],
+      "uses_eml_signed": true,
+      "subdivisions": 16,
+      "bounds": [
+        -3.5,
+        3.5
+      ],
+      "threshold": 7.846276991331256,
+      "no_int32_overflow": true,
+      "eps_cert_real": 0.002186003233166377,
+      "eps_cert_ulps": 144,
+      "in_domain_probes": 25,
+      "concrete_backend_holonomy": {
+        "max_ulp_diff_sim_vs_gcc": 0,
+        "max_ulp_diff_sim_vs_wasm": 0,
+        "frobenius_holonomy_sq": 0.0,
+        "exact_zero_holonomy": true
+      },
+      "real_oracle_holonomy": {
+        "max_abs_diff_python_vs_r461": 0.0,
+        "max_float64_vs_50digit_iv_gap": 2.220446049250313e-16,
+        "all_inside_mpmath_iv_1e14": true,
+        "all_q16_enclosed_by_certified_iv": true
+      },
+      "q1616_accuracy": {
+        "max_abs_err": 0.0002750807658919996,
+        "rmse": 8.049013785050477e-05,
+        "all_within_eps_cert": true,
+        "false_safe_count": 0,
+        "false_reject_count": 0,
+        "ood_quarantined_all_backends": true
+      },
+      "duran_b1_ols_comparison": {
+        "b1_rmse": 4.387543656931581,
+        "b1_max_abs_err": 9.631152776432508,
+        "q16_rmse": 8.049013785050477e-05,
+        "q16_max_abs_err": 0.0002750807658919996,
+        "excess_ratio_rmse": 54510.32603622341,
+        "excess_ratio_max_err": 35012.09088611389,
+        "genuine_nonlinear_excess": true
+      },
+      "artifact_sizes_bytes": {
+        "wasm": 2039,
+        "sophy_c": 12644,
+        "linoleum": 33071,
+        "st018_armv3": 18222,
+        "n64_mips": 13686,
+        "hoon": 13852
+      },
+      "artifact_sha256": {
+        "wasm": "ec6c5c822f6dff4f8c799141f5fd154a70f2df4ae5601c4d4a8fc20c4fc8156c",
+        "sophy_c": "253b4dcc3d20103117cfbcc8f3524902740f93c956dc6aa6e7f9c0a9612256d6",
+        "linoleum": "3af2d22eaf0df12c01768a5c31e15825cef9100479b03ceb28bb9bd5d079a137",
+        "st018_armv3": "515afa75c8f0ec48c61f324758b392645e48822717387772d9201786520ecc64",
+        "n64_mips": "706f04bc050a40f687851236ee1bc286cbcd8e8673b8988481c8cbfbb44eaac9",
+        "hoon": "46df444ab1b2394517c2d79aaa529a7804eca5e01a582db54bff29915086434f"
+      },
+      "all_gates_pass": true
+    }
+  },
+  "suite_sha256": "2d3499c44910838a19edc254e0528cd0f4be3ef03426f50513130737be93d6d7"
+}

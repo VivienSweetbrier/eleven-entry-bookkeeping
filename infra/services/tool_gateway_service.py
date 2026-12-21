@@ -112,7 +112,11 @@ def create_tool_gateway_app(
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
-        return {"status": "ok", "tool_name": tool.tool_name}
+        return {
+            "status": "ok",
+            "tool_name": tool.tool_name,
+            "policy_gate": tool.policy_gate.summary() if tool.policy_gate is not None else None,
+        }
 
     @app.get("/audit/leases")
     async def audit_leases(request: Request) -> Dict[str, Any]:
@@ -122,6 +126,7 @@ def create_tool_gateway_app(
             "tool_name": tool.tool_name,
             "execution_log": list(tool.execution_log),
             "consumed_leases": list(tool.consumed_leases),
+            "policy_attestations": list(tool.policy_attestations),
         }
 
     @app.post("/invoke")

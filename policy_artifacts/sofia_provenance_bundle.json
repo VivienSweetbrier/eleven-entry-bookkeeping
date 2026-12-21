@@ -1,0 +1,197 @@
+{
+  "attestation": "probabilistic_structural",
+  "verdict": "ADMITTED",
+  "all_shipped_modules_admitted": true,
+  "hostile_rogue_binary_refused": true,
+  "eml_suite_sha256": "2d3499c44910838a19edc254e0528cd0f4be3ef03426f50513130737be93d6d7",
+  "graphify_audit": {
+    "tool": "graphify",
+    "tool_bin": "C:\\Users\\Vivian\\.local\\bin\\graphify.exe",
+    "llm_tokens_used": 0,
+    "graph_json_sha256": "3084b3e8d5c1c7f225ed79faba5495af67d41f5e6017d672b1f5b30f2625c473",
+    "staged_files_sha256": {
+      "ix_lino.py": "e488afc9cccb4225a6b1cf0344de578b1401a75496b4c12077119f5c0dd68fda",
+      "eml_tower.py": "dcd0110cd72c1a86953fb7595c3b36757d21d76af3eec100b738a75299dde951",
+      "EMLQueueGate.c": "1e2511ca652a9708568090f229c8d4aaa5e5dcbe4234f26fafcee34e793d9154",
+      "EMLWeibullSurvival.c": "795b90470d5fa537af2daa614ed8e7ca2d488fe27e53ee811d16eaca594bd9af",
+      "EMLIRT2PL.c": "dc6c35da466f80e2b35e219b880ab41dbd27c67abddd14485c2ab97e646e3b72",
+      "EMLBayes1PLNegLogPost.c": "55e1a3e65807d4761fc4d16ba3132538c1311c1184a3d92c13fc8d0779fac9e2",
+      "EMLDoubleWell2D.c": "73f6a301b2163da699d4f0fa045d8234681e8ac60462859b1106222cb4f07da1"
+    },
+    "node_count": 301,
+    "edge_count": 803,
+    "edge_confidence_counts": {
+      "EXTRACTED": 680,
+      "INFERRED": 123
+    },
+    "provenance_seam_preserved": true
+  },
+  "module_verdicts": {
+    "verified_queue_bound.json": {
+      "module_name": "EMLQueueGate",
+      "verdict": "ADMITTED",
+      "refusal_reasons": [],
+      "text_section_bytes": 326,
+      "text_relocations": 0,
+      "instruction_count": 89,
+      "call_instruction_count": 0,
+      "undefined_external_symbols": [],
+      "booked_symbol_receipts": {
+        "EMLQueueGate_run": {
+          "source_file": "EMLQueueGate.c",
+          "source_location": "L72",
+          "origin": "ast",
+          "edge_confidences": [
+            "EXTRACTED"
+          ]
+        }
+      },
+      "rea_evidence_ids": {
+        "obj_symbols": "ev_beaf78cddbd3b1a57e4f886e8019f20b0b47b695c39e887a125de68d33af898e",
+        "obj_disassemble": "ev_6aa1ff085ffed4ad4166874f939ec123c8d88b2bd415b0a5a95d629023289af9",
+        "obj_file_headers": "ev_0eb50b7cd107d333656262c7306721b3298537081db34876a57df65b487d7bd4",
+        "linked_pe_artifact": "ev_3100b8d30586b2472348ee85b8012f5f788a25369e98a19b1129c1c5a2064b68"
+      },
+      "wasm_zero_imports": true,
+      "obj_sha256": "0989b0ef91245228e80f8637a6a868f52dd06ad93825217404ff5ad647a2ac90",
+      "c_source_sha256": "35b690fe7de57429c777dcdc77b76f7822c7da5366b6c8b8a54f9fe110e0f077"
+    },
+    "weibull_survival_lowered_eml.json": {
+      "module_name": "EMLWeibullSurvival",
+      "verdict": "ADMITTED",
+      "refusal_reasons": [],
+      "text_section_bytes": 1113,
+      "text_relocations": 0,
+      "instruction_count": 280,
+      "call_instruction_count": 0,
+      "undefined_external_symbols": [],
+      "booked_symbol_receipts": {
+        "EMLWeibullSurvival_run": {
+          "source_file": "EMLWeibullSurvival.c",
+          "source_location": "L70",
+          "origin": "ast",
+          "edge_confidences": [
+            "EXTRACTED"
+          ]
+        }
+      },
+      "rea_evidence_ids": {
+        "obj_symbols": "ev_4db5b77ff14eccd3d30b86ad7a35be306cfd3085939b69314e5a975d55b36534",
+        "obj_disassemble": "ev_3c13b080d62ab0e243eb9270e8427cd8acf2e3f60ab1a1dfdda3238001cbf5d6",
+        "obj_file_headers": "ev_477687a6d858da73b6cb3886822d3b828ee99d4f6ee64da6cda22a576593806d",
+        "linked_pe_artifact": "ev_25f571f8fdb16ed27b4cb8864f2aa9b81a9783694f5f1da59a63645d58a08948"
+      },
+      "wasm_zero_imports": true,
+      "obj_sha256": "fa615cfb41601829f2fcfe9a9c677172e2934e819612dfa0a6e361865be6c847",
+      "c_source_sha256": "88e492d9077f550b39af50cd8df57add3d55ffeaa3666688b617031ff4e0ca66"
+    },
+    "irt_2pl_typed_eml.json": {
+      "module_name": "EMLIRT2PL",
+      "verdict": "ADMITTED",
+      "refusal_reasons": [],
+      "text_section_bytes": 867,
+      "text_relocations": 0,
+      "instruction_count": 214,
+      "call_instruction_count": 0,
+      "undefined_external_symbols": [],
+      "booked_symbol_receipts": {
+        "EMLIRT2PL_run": {
+          "source_file": "EMLIRT2PL.c",
+          "source_location": "L69",
+          "origin": "ast",
+          "edge_confidences": [
+            "EXTRACTED"
+          ]
+        }
+      },
+      "rea_evidence_ids": {
+        "obj_symbols": "ev_702fe92b4d2bd920643c438eac5449a486f5349c6f1ec84d963212dd76b7fab2",
+        "obj_disassemble": "ev_8c7f54e0a558db9679f745f7f08591aefbfe3992562a632b4bfcedaa36c9ce70",
+        "obj_file_headers": "ev_4031fdbfa7b833fae925a417aa0f581644cf30a1564f5e1a283df45e07e559c5",
+        "linked_pe_artifact": "ev_0186312bc55b02f9d537ec538492e2c65e257ae927ec2091eb7cfcaa92e61fd8"
+      },
+      "wasm_zero_imports": true,
+      "obj_sha256": "415bf1b6232969451bbabe328c757d10de618a27ef7987a9e945ae2d458a3352",
+      "c_source_sha256": "511fedfd9cf2cce5ed15629a647cf4ff7440f54de77e8e2d9573f16af447097a"
+    },
+    "bayes_1pl_neg_logpost_eml.json": {
+      "module_name": "EMLBayes1PLNegLogPost",
+      "verdict": "ADMITTED",
+      "refusal_reasons": [],
+      "text_section_bytes": 1543,
+      "text_relocations": 0,
+      "instruction_count": 387,
+      "call_instruction_count": 0,
+      "undefined_external_symbols": [],
+      "booked_symbol_receipts": {
+        "EMLBayes1PLNegLogPost_run": {
+          "source_file": "EMLBayes1PLNegLogPost.c",
+          "source_location": "L86",
+          "origin": "ast",
+          "edge_confidences": [
+            "EXTRACTED"
+          ]
+        }
+      },
+      "rea_evidence_ids": {
+        "obj_symbols": "ev_583bfd8bafa7ee557441d754ec02d5560acd812e184fdb4a0bb9b274cee30089",
+        "obj_disassemble": "ev_ac2c3e659aa0bf1e1c0026f4192605c4f624e53a4c8deb6cbcabfc743f147625",
+        "obj_file_headers": "ev_e2491cf1d757b1119284d9da9fd58bb0064f26a8f1052f279c36a02e674c9c2e",
+        "linked_pe_artifact": "ev_d290888426a55e7151857b2a8091622d57dd9c0117ff73b35b7d86a50bc38e2b"
+      },
+      "wasm_zero_imports": true,
+      "obj_sha256": "5ea67a1952fb2eda79e8ac800aee817bc20c71981110b4e37e37c20d44bf8191",
+      "c_source_sha256": "2c7fb2054f6533a08bd944e7ec13a9ae48f1911b3d7f5c7a4a49c78d90f1fea9"
+    },
+    "double_well_2d_typed_eml.json": {
+      "module_name": "EMLDoubleWell2D",
+      "verdict": "ADMITTED",
+      "refusal_reasons": [],
+      "text_section_bytes": 2013,
+      "text_relocations": 0,
+      "instruction_count": 493,
+      "call_instruction_count": 0,
+      "undefined_external_symbols": [],
+      "booked_symbol_receipts": {
+        "EMLDoubleWell2D_run": {
+          "source_file": "EMLDoubleWell2D.c",
+          "source_location": "L86",
+          "origin": "ast",
+          "edge_confidences": [
+            "EXTRACTED"
+          ]
+        }
+      },
+      "rea_evidence_ids": {
+        "obj_symbols": "ev_c714a2690c561b0fca16eb6f2c1703912e7ed425c840c44e730cfddfa94aaa89",
+        "obj_disassemble": "ev_5355b0a0e9f53bf3c301e0676d6f5246c6165fe3c0138918a0843799d03a9b2c",
+        "obj_file_headers": "ev_89bdf4e7c2948d21820155a4678acbc827b026a74d3cea5abfc67ba4a01ec3ed",
+        "linked_pe_artifact": "ev_5c57e495aafdf7491afd417114576975f56ceafbda67026634a8a38a460dd9f9"
+      },
+      "wasm_zero_imports": true,
+      "obj_sha256": "8e536e0e9613e647ab26c6cb77e7831b7ae3963c9ff1a9eef0965c6d1fbc00f7",
+      "c_source_sha256": "253b4dcc3d20103117cfbcc8f3524902740f93c956dc6aa6e7f9c0a9612256d6"
+    }
+  },
+  "hostile_rogue_selftest": {
+    "verdict": "REFUSED",
+    "refusal_reasons": [
+      "UNBOOKED_BINARY_SYMBOLS: ['phone_home'] present in `.text`",
+      "UNPROVENANCED_SYMBOL: `phone_home` in compiled binary has no EXTRACTED `.c` node in graphify",
+      "UNPROVENANCED_SYMBOL: `RogueGate_run` in compiled binary has no EXTRACTED `.c` node in graphify",
+      "UNBOOKED_EXTERNAL_IMPORTS: ['malloc'] (FORBIDDEN_MATCH=['malloc'])",
+      "NONZERO_TEXT_RELOCATIONS: nreloc=2 in pure kernel `.text`",
+      "EXTERNAL_CALL_INSTRUCTIONS: ['0:\\te9 00 00 00 00       \\tjmp    5 <phone_home+0x5>', '1d:\\te8 00 00 00 00       \\tcall   22 <RogueGate_run+0x12>']"
+    ],
+    "undefined_external_symbols": [
+      "malloc"
+    ],
+    "rea_evidence_ids": {
+      "obj_symbols": "ev_83526a169bb1f0dd8674fc5d942a7e5418dc6b7dd5e0945a9979fc09447fa0cc",
+      "obj_disassemble": "ev_f2ce72ec6332c279e858c4b4c3f8251ecfd8eae24f38cbde163cbbc4ec4fed96",
+      "obj_file_headers": "ev_94a6d2fc01ad8351d4d91204124e1c44bab8e976c264eff3296e0bc857ab13d8",
+      "linked_pe_artifact": null
+    }
+  },
+  "bundle_sha256": "28c4e058bbefc0775a2dcbf753f090f47c63cabec01100fb21ab78c23101c629"
+}

@@ -1,6 +1,7 @@
 """Isolated Enforcer HTTP control-plane service, Postgres mirror hook, and signed fail-closed revocation oracle."""
 from __future__ import annotations
 
+import base64
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
@@ -63,6 +64,18 @@ def _require_strict_bool(val: Any, field_name: str) -> bool:
     if type(val) is not bool:
         raise HTTPException(status_code=400, detail=f"{field_name} must be a boolean")
     return val
+
+
+def _decode_optional_base64_field(body: Mapping[str, Any], field_name: str) -> Optional[bytes]:
+    raw_val = body.get(field_name)
+    if raw_val is None:
+        return None
+    if not isinstance(raw_val, str):
+        raise HTTPException(status_code=400, detail=f"{field_name} must be a base64 string")
+    try:
+        return base64.b64decode(raw_val, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name}: {exc}") from exc
 
 
 def _parse_json_object(body_bytes: bytes) -> Dict[str, Any]:
@@ -394,6 +407,7 @@ def _register_core_routes(
             "enforcer_id": enforcer.enforcer_id,
             "tenant_id": enforcer.tenant_id,
             "pg_mirror": pg_mirror.status() if pg_mirror is not None else {"enabled": False},
+            "policy_gate": enforcer.policy_gate.summary() if enforcer.policy_gate is not None else None,
         }
 
     @app.get("/mandates/{mandate_id}/revoked")
@@ -568,6 +582,7 @@ def _register_action_routes(
         approval = _approval_from_dict(approval_raw) if isinstance(approval_raw, Mapping) else None
         raw_ttl = body.get("lease_ttl_seconds")
         ttl = None if raw_ttl is None else _require_strict_int(raw_ttl, "lease_ttl_seconds", min_value=1)
+        params_bytes = _decode_optional_base64_field(body, "parameters_b64")
         token, mirror_res = _execute_mirrored_mutation(
             enforcer,
             pg_mirror,
@@ -577,6 +592,7 @@ def _register_action_routes(
                 approval=approval,
                 enforcer_signer=ledger_signer,
                 lease_ttl_seconds=ttl,
+                parameters_bytes=params_bytes,
             ),
         )
         tok_dict = token.payload_dict() | {"signature_hex": token.signature_hex}
@@ -891,12 +907,15 @@ class RemoteEnforcerClient:
         actor_signer: Optional[PartyKeypair] = None,
         approval: Optional[ReleaseApproval] = None,
         lease_ttl_seconds: Optional[int] = None,
+        parameters_bytes: Optional[bytes] = None,
     ) -> ExecutionCapabilityToken:
         payload: Dict[str, Any] = {"proposal": asdict(proposal)}
         if approval is not None:
             payload["approval"] = approval.payload_dict() | {"signature_hex": approval.signature_hex}
         if lease_ttl_seconds is not None:
             payload["lease_ttl_seconds"] = int(lease_ttl_seconds)
+        if parameters_bytes is not None:
+            payload["parameters_b64"] = base64.b64encode(parameters_bytes).decode("ascii")
         resp = self._signed_request(
             "POST",
             "/actions/propose-lease",

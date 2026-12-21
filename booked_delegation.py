@@ -792,6 +792,7 @@ class CapabilityProtectedTool:
         min_cost_minor: int = 0,
         revocation_checker: Optional[Callable[[str], bool]] = None,
         require_parameters_bytes: bool = False,
+        policy_gate: Optional[Any] = None,
     ) -> None:
         self.tool_name = _require_non_empty_str(tool_name, "tool_name")
         self._tool_keypair = tool_keypair
@@ -802,7 +803,8 @@ class CapabilityProtectedTool:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.min_cost_minor = _require_non_neg_int(min_cost_minor, "min_cost_minor")
         self.revocation_checker = revocation_checker
-        self.require_parameters_bytes = bool(require_parameters_bytes)
+        self.policy_gate = policy_gate
+        self.require_parameters_bytes = bool(require_parameters_bytes) or (policy_gate is not None)
         self._lock = threading.RLock()
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
@@ -876,6 +878,36 @@ class CapabilityProtectedTool:
             BEGIN
                 SELECT RAISE(ABORT, 'append-only tool_executions: DELETE forbidden');
             END;
+
+            CREATE TABLE IF NOT EXISTS tool_policy_attestations (
+                att_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                lease_id TEXT NOT NULL UNIQUE,
+                action_id TEXT NOT NULL,
+                mandate_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                module_name TEXT NOT NULL,
+                gate_code INTEGER NOT NULL,
+                gate_name TEXT NOT NULL,
+                margin_q16 INTEGER NOT NULL,
+                wasm_sha256 TEXT NOT NULL,
+                bundle_sha256 TEXT NOT NULL,
+                rea_evidence_id TEXT NOT NULL,
+                graphify_source TEXT NOT NULL,
+                decision_sha256 TEXT NOT NULL,
+                attested_at TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS tool_policy_attestations_no_update
+            BEFORE UPDATE ON tool_policy_attestations
+            BEGIN
+                SELECT RAISE(ABORT, 'append-only tool_policy_attestations: UPDATE forbidden');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS tool_policy_attestations_no_delete
+            BEFORE DELETE ON tool_policy_attestations
+            BEGIN
+                SELECT RAISE(ABORT, 'append-only tool_policy_attestations: DELETE forbidden');
+            END;
             """
         )
 
@@ -908,6 +940,20 @@ class CapabilityProtectedTool:
             ).fetchall()
             return tuple(dict(r) for r in rows)
 
+    @property
+    def policy_attestations(self) -> Tuple[Dict[str, Any], ...]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT lease_id, action_id, mandate_id, tool_name, module_name,
+                       gate_code, gate_name, margin_q16, wasm_sha256, bundle_sha256,
+                       rea_evidence_id, graphify_source, decision_sha256, attested_at
+                FROM tool_policy_attestations WHERE tool_name=? ORDER BY att_seq ASC
+                """,
+                (self.tool_name,),
+            ).fetchall()
+            return tuple(dict(r) for r in rows)
+
     def _enforce_tool_monotonic_clock(self, cur: sqlite3.Cursor, now_dt: datetime) -> str:
         now_utc = now_dt.astimezone(timezone.utc) if now_dt.tzinfo is not None else now_dt.replace(tzinfo=timezone.utc)
         now_iso = _format_utc_iso(now_utc)
@@ -922,6 +968,13 @@ class CapabilityProtectedTool:
         )
         return now_iso
 
+    def _enforce_tool_policy_gate(self, parameters_bytes: Optional[bytes]) -> Optional[Any]:
+        if self.policy_gate is None:
+            return None
+        if parameters_bytes is None:
+            raise OffBooksBypassError("Tool with compiled policy_gate requires canonical parameters_bytes")
+        return self.policy_gate.require_admitted(parameters_bytes)
+
     def _verify_token_and_payload(
         self,
         cur: sqlite3.Cursor,
@@ -929,7 +982,7 @@ class CapabilityProtectedTool:
         payload: bytes,
         actual_cost_minor: int,
         parameters_bytes: Optional[bytes] = None,
-    ) -> str:
+    ) -> Tuple[str, Optional[Any]]:
         if not isinstance(token, ExecutionCapabilityToken):
             raise OffBooksBypassError(f"Tool '{self.tool_name}' refused off-the-books invocation without ExecutionCapabilityToken")
         if token.tool_name != self.tool_name:
@@ -969,7 +1022,7 @@ class CapabilityProtectedTool:
             raise OffBooksBypassError(
                 f"Actual cost {actual_cost_minor} exceeds capability ceiling {token.max_cost_minor}"
             )
-        return executed_at
+        return executed_at, self._enforce_tool_policy_gate(parameters_bytes)
 
     def _perform_effect(self, token: ExecutionCapabilityToken, payload: bytes, executed_at: str) -> bytes:
         return payload
@@ -980,11 +1033,11 @@ class CapabilityProtectedTool:
         payload: bytes,
         actual_cost_minor: int,
         parameters_bytes: Optional[bytes],
-    ) -> str:
+    ) -> Tuple[str, Optional[Any]]:
         self._conn.execute("BEGIN IMMEDIATE;")
         try:
             cur = self._conn.cursor()
-            executed_at = self._verify_token_and_payload(
+            executed_at, policy_decision = self._verify_token_and_payload(
                 cur, token, payload, actual_cost_minor, parameters_bytes=parameters_bytes
             )
             assert token is not None
@@ -993,7 +1046,7 @@ class CapabilityProtectedTool:
                 (token.lease_id, token.action_id, token.mandate_id, self.tool_name, executed_at),
             )
             self._conn.execute("COMMIT;")
-            return executed_at
+            return executed_at, policy_decision
         except Exception:
             self._conn.execute("ROLLBACK;")
             raise
@@ -1007,10 +1060,17 @@ class CapabilityProtectedTool:
         parameters_bytes: Optional[bytes] = None,
     ) -> ExternalExecutionReceipt:
         with self._lock:
-            executed_at = self._burn_lease_before_effect(token, payload, actual_cost_minor, parameters_bytes)
+            executed_at, policy_decision = self._burn_lease_before_effect(
+                token, payload, actual_cost_minor, parameters_bytes
+            )
             assert token is not None
             effect_bytes = self._perform_effect(token, payload, executed_at)
-            result_hash = hashlib.sha256(effect_bytes).hexdigest()
+            if policy_decision is not None:
+                result_hash = hashlib.sha256(
+                    effect_bytes + b"|POLICY_GATE|" + str(policy_decision.decision_sha256).encode("ascii")
+                ).hexdigest()
+            else:
+                result_hash = hashlib.sha256(effect_bytes).hexdigest()
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 cur = self._conn.cursor()
@@ -1038,6 +1098,32 @@ class CapabilityProtectedTool:
                         executed_at,
                     ),
                 )
+                if policy_decision is not None:
+                    cur.execute(
+                        """
+                        INSERT INTO tool_policy_attestations(
+                            lease_id, action_id, mandate_id, tool_name, module_name,
+                            gate_code, gate_name, margin_q16, wasm_sha256, bundle_sha256,
+                            rea_evidence_id, graphify_source, decision_sha256, attested_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            token.lease_id,
+                            token.action_id,
+                            token.mandate_id,
+                            self.tool_name,
+                            policy_decision.module_name,
+                            int(policy_decision.gate_code),
+                            str(policy_decision.gate_name),
+                            int(policy_decision.margin_q16),
+                            str(policy_decision.wasm_sha256),
+                            str(policy_decision.bundle_sha256),
+                            str(policy_decision.rea_obj_symbols_evidence_id),
+                            f"{policy_decision.graphify_source_file}:{policy_decision.graphify_source_location}",
+                            str(policy_decision.decision_sha256),
+                            executed_at,
+                        ),
+                    )
                 self._conn.execute("COMMIT;")
             except Exception:
                 self._conn.execute("ROLLBACK;")
@@ -1138,6 +1224,7 @@ class BookedDelegationEnforcer:
         default_lease_ttl_seconds: int = 30,
         cap_lease_ttl_to_window: bool = True,
         max_submandates_per_parent: int = 128,
+        policy_gate: Optional[Any] = None,
     ) -> None:
         self.enforcer_id = _require_non_empty_str(enforcer_id, "enforcer_id")
         self.enforcer_public_key_hex = _require_non_empty_str(enforcer_public_key_hex, "enforcer_public_key_hex").lower()
@@ -1148,6 +1235,7 @@ class BookedDelegationEnforcer:
         self.default_lease_ttl_seconds = _require_pos_int(default_lease_ttl_seconds, "default_lease_ttl_seconds")
         self.cap_lease_ttl_to_window = bool(cap_lease_ttl_to_window)
         self.max_submandates_per_parent = _require_pos_int(max_submandates_per_parent, "max_submandates_per_parent")
+        self.policy_gate = policy_gate
         self.book = BookV2(db_path=db_path, tenant_id=self.tenant_id)
         self.acct_authority = "acct.bd.authority"
         self.acct_escrow = "acct.bd.escrow"
@@ -2144,6 +2232,28 @@ class BookedDelegationEnforcer:
                 f"Rule 8: Duplicate idempotency_key refused (idempotency_key={proposal.idempotency_key!r})"
             )
 
+    def _enforce_enforcer_policy_gate(
+        self,
+        proposal: ActionProposal,
+        parameters_bytes: Optional[bytes],
+    ) -> Optional[Any]:
+        if self.policy_gate is None:
+            return None
+        if parameters_bytes is None:
+            raise OffBooksBypassError(
+                "Enforcer with compiled policy_gate requires canonical parameters_bytes matching proposal.parameters_hash"
+            )
+        if hashlib.sha256(parameters_bytes).hexdigest() != proposal.parameters_hash:
+            raise OffBooksBypassError(
+                "Enforcer parameters_bytes SHA-256 mismatch against proposal.parameters_hash; tampered parameters refused"
+            )
+        return self.policy_gate.require_admitted(parameters_bytes)
+
+    @staticmethod
+    def _attach_policy_decision(reason_obj: Dict[str, Any], policy_decision: Optional[Any]) -> None:
+        if policy_decision is not None:
+            reason_obj["compiled_policy_gate"] = policy_decision.to_ledger_dict()
+
     def propose_and_mint_lease(
         self,
         proposal: ActionProposal,
@@ -2151,9 +2261,11 @@ class BookedDelegationEnforcer:
         approval: Optional[ReleaseApproval] = None,
         enforcer_signer: PartyKeypair,
         lease_ttl_seconds: Optional[int] = None,
+        parameters_bytes: Optional[bytes] = None,
     ) -> ExecutionCapabilityToken:
-        """Stage 4.4 atomic gate: enforces Rules 1–6 & 8, books 'owed' entry, and mints single-use capability token."""
+        """Stage 4.4 atomic gate: enforces Rules 1–6 & 8 (+ optional compiled policy_gate), books 'owed' entry, and mints single-use capability token."""
         ttl = self.default_lease_ttl_seconds if lease_ttl_seconds is None else _require_pos_int(lease_ttl_seconds, "lease_ttl_seconds")
+        policy_decision = self._enforce_enforcer_policy_gate(proposal, parameters_bytes)
         with self.book._lock:
             self.book._begin_immediate()
             try:
@@ -2188,6 +2300,7 @@ class BookedDelegationEnforcer:
                     "artifact_hash": proposal.artifact_hash,
                     "semantic_fingerprint": fp,
                 }
+                self._attach_policy_decision(reason_obj, policy_decision)
                 approval_envelope: Optional[str] = None
                 if approval is not None:
                     reason_obj["release_approval_digest"] = approval.digest_sha256()
